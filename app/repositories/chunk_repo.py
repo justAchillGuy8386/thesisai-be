@@ -1,6 +1,6 @@
 from typing import List, Optional, Tuple
 from sqlalchemy import select, update, delete
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.document_chunk import DocumentChunk
 from app.schemas.document import ChunkItem
@@ -132,6 +132,24 @@ class ChunkRepository:
         """Fetch a single chunk by its primary key ID."""
         stmt = select(DocumentChunk).where(DocumentChunk.id == chunk_id)
         return db.scalar(stmt)
+
+    def get_by_ids_with_document(
+        self,
+        db: Session,
+        chunk_ids: List[int],
+    ) -> List[DocumentChunk]:
+        """Batch-fetch chunks along with their parent Document metadata (avoids N+1 queries)."""
+        if not chunk_ids:
+            return []
+        unique_ids = list({int(cid) for cid in chunk_ids if cid is not None})
+        if not unique_ids:
+            return []
+        stmt = (
+            select(DocumentChunk)
+            .options(joinedload(DocumentChunk.document))
+            .where(DocumentChunk.id.in_(unique_ids))
+        )
+        return list(db.scalars(stmt).all())
 
     def delete_chunks_by_document(
         self,

@@ -2,7 +2,7 @@ import os
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -90,6 +90,47 @@ class AudioPrivacyService:
             logger.error(f"Lỗi khi tiêu hủy file âm thanh Answer #{answer.id}: {e}")
             db.rollback()
             return False
+
+    def purge_session_audio(
+        self,
+        db: Session,
+        answers: List[Answer],
+    ) -> Tuple[int, int]:
+        """
+        Tiêu hủy hàng loạt toàn bộ tệp âm thanh còn lưu trữ ('active') của một phiên luyện tập,
+        bảo lưu 100% transcript và kết quả đánh giá.
+        Trả về tuple (purged_count, already_purged_count).
+        """
+        purged_count = 0
+        already_purged_count = 0
+
+        for ans in answers:
+            if ans.audio_status == "purged":
+                already_purged_count += 1
+                continue
+
+            try:
+                if ans.audio_path and os.path.exists(ans.audio_path):
+                    file_path = Path(ans.audio_path)
+                    file_path.unlink(missing_ok=True)
+                    parent_dir = file_path.parent
+                    if parent_dir.exists() and not any(parent_dir.iterdir()):
+                        parent_dir.rmdir()
+
+                ans.audio_path = None
+                ans.audio_status = "purged"
+                ans.audio_purged_at = datetime.utcnow()
+                purged_count += 1
+            except Exception as e:
+                logger.error(f"Lỗi khi tiêu hủy file âm thanh của Answer #{ans.id}: {e}")
+
+        if purged_count > 0:
+            db.commit()
+            logger.info(
+                f"Privacy-by-Design: Đã tiêu hủy hàng loạt {purged_count} tệp ghi âm của phiên luyện tập."
+            )
+
+        return purged_count, already_purged_count
 
 
 audio_privacy_service = AudioPrivacyService()

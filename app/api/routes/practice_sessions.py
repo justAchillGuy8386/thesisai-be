@@ -14,12 +14,19 @@ from app.schemas.session import (
     PracticeSessionProgressResponse,
 )
 from app.schemas.question import QuestionResponse
+from app.schemas.report import (
+    SessionReportResponse,
+    SessionPurgeAudioResponse,
+    ProjectProgressCurveResponse,
+)
 from app.repositories.project_repo import project_repo
 from app.repositories.chunk_repo import chunk_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.repositories.session_repo import session_repo
 from app.repositories.question_repo import question_repo
 from app.services.question_generator import question_generator_service
+from app.services.session_report_service import session_report_service
+from app.services.audio_privacy_service import audio_privacy_service
 
 router = APIRouter(tags=["practice-sessions"])
 
@@ -424,4 +431,141 @@ def update_practice_session_status(
         ended_at=updated_session.ended_at,
         questions=question_responses,
     )
+
+
+@router.get(
+    "/practice/sessions/{session_id}/report",
+    response_model=SessionReportResponse,
+    summary="Lấy Báo cáo Đánh giá Tổng kết đầy đủ của phiên luyện tập (kèm trích dẫn trang/slide)",
+)
+def get_practice_session_report(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> SessionReportResponse:
+    """
+    Tổng hợp toàn bộ báo cáo phiên luyện tập (Phase 10):
+    - Điểm ước tính tổng thể, nội dung, phong thái, mức độ sẵn sàng bảo vệ.
+    - Chi tiết từng câu hỏi: audio player, transcript, rubric, nhận xét & trích dẫn trang tài liệu.
+    - Thông báo trung thực các câu lỗi hoặc còn đang xử lý ngầm.
+    """
+    session_obj = session_repo.get_by_id(db, session_id)
+    if not session_obj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
+        )
+
+    project = project_repo.get_by_id(db, session_obj.project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Đề tài liên quan đến phiên luyện tập không tồn tại.",
+        )
+
+    is_owner = project.student_id == current_user.id
+    is_supervisor = project.supervisor_id == current_user.id
+    is_admin = current_user.role == "admin"
+    if not (is_owner or is_supervisor or is_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền xem báo cáo phiên luyện tập này.",
+        )
+
+    return session_report_service.build_session_report(
+        db=db,
+        session_obj=session_obj,
+        project=project,
+    )
+
+
+@router.post(
+    "/practice/sessions/{session_id}/purge-all-audio",
+    response_model=SessionPurgeAudioResponse,
+    summary="Tiêu hủy toàn bộ tệp âm thanh còn lưu trữ của phiên luyện tập (Privacy-by-Design)",
+)
+def purge_session_all_audio(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> SessionPurgeAudioResponse:
+    """
+    Xóa triệt để tất cả các file ghi âm giọng nói đang còn lưu trữ của một phiên,
+    bảo toàn 100% bản gỡ băng (transcript) và kết quả chấm điểm.
+    """
+    session_obj = session_repo.get_by_id(db, session_id)
+    if not session_obj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
+        )
+
+    project = project_repo.get_by_id(db, session_obj.project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Đề tài không tồn tại.",
+        )
+
+    is_owner = project.student_id == current_user.id
+    is_admin = current_user.role == "admin"
+    if not (is_owner or is_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền tiêu hủy tệp âm thanh của phiên này.",
+        )
+
+    answers = [q.answer for q in session_obj.questions if q.answer is not None]
+    purged_count, already_purged_count = audio_privacy_service.purge_session_audio(
+        db=db,
+        answers=answers,
+    )
+
+    if purged_count > 0:
+        msg = (
+            f"Đã tiêu hủy an toàn {purged_count} tệp ghi âm của phiên. "
+            "Toàn bộ transcript và điểm số đánh giá vẫn được bảo lưu."
+        )
+    else:
+        msg = "Tất cả tệp ghi âm trong phiên này đều đã được tiêu hủy trước đó."
+
+    return SessionPurgeAudioResponse(
+        session_id=session_obj.id,
+        purged_count=purged_count,
+        already_purged_count=already_purged_count,
+        message=msg,
+    )
+
+
+@router.get(
+    "/projects/{project_id}/practice/progress-curve",
+    response_model=ProjectProgressCurveResponse,
+    summary="Lấy dữ liệu Biểu đồ Tiến bộ qua nhiều phiên luyện tập của đề tài",
+)
+def get_project_progress_curve(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ProjectProgressCurveResponse:
+    """
+    Thống kê diễn biến điểm số (tổng thể, nội dung, phong thái) theo thứ tự thời gian
+    qua các phiên luyện tập của đề tài (dựa trên dữ liệu DB, hoạt động ngay cả khi audio đã tiêu hủy).
+    """
+    project = project_repo.get_by_id(db, project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy đề tài đồ án tốt nghiệp.",
+        )
+
+    is_owner = project.student_id == current_user.id
+    is_supervisor = project.supervisor_id == current_user.id
+    is_admin = current_user.role == "admin"
+    if not (is_owner or is_supervisor or is_admin):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền xem thống kê tiến bộ của đề tài này.",
+        )
+
+    return session_report_service.build_project_progress_curve(db=db, project=project)
 

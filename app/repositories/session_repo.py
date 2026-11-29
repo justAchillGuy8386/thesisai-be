@@ -72,6 +72,22 @@ class SessionRepository:
             .all()
         )
 
+    def list_by_project_id_with_evaluations(
+        self, db: Session, project_id: int
+    ) -> List[PracticeSession]:
+        """Fetch all sessions for a project chronologically with answers & evaluations eagerly loaded."""
+        return (
+            db.query(PracticeSession)
+            .options(
+                joinedload(PracticeSession.questions)
+                .joinedload(Question.answer)
+                .joinedload(Answer.evaluation)
+            )
+            .filter(PracticeSession.project_id == project_id)
+            .order_by(PracticeSession.id.asc())
+            .all()
+        )
+
     def count_by_project_id(self, db: Session, project_id: int) -> int:
         return db.query(PracticeSession).filter(PracticeSession.project_id == project_id).count()
 
