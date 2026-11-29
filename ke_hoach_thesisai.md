@@ -359,10 +359,10 @@ Sinh viên bấm Nộp câu 1
    - **Biểu đồ tiến bộ (Learning Progress Curve):** Thống kê so sánh điểm số, kỹ năng và mức độ cải thiện qua nhiều phiên luyện tập dựa trên lịch sử transcript/điểm số trong DB (vẫn theo dõi tốt ngay cả khi file audio đã được tiêu hủy).
 
 #### Tiêu chí hoàn thành:
-- [ ] Báo cáo tải đầy đủ thông tin sau khi tất cả các job ngầm hoàn thành.
-- [ ] Trình phát audio phát tốt file âm thanh của từng câu (khi audio còn lưu trữ).
-- [ ] Tính năng tiêu hủy âm thanh hoạt động an toàn, không làm mất kết quả đánh giá.
-- [ ] Trích dẫn bằng chứng rõ ràng, giúp ích thực tế cho sinh viên.
+- [x] Báo cáo tải đầy đủ thông tin sau khi tất cả các job ngầm hoàn thành.
+- [x] Trình phát audio phát tốt file âm thanh của từng câu (khi audio còn lưu trữ).
+- [x] Tính năng tiêu hủy âm thanh hoạt động an toàn, không làm mất kết quả đánh giá.
+- [x] Trích dẫn bằng chứng rõ ràng, giúp ích thực tế cho sinh viên.
 
 ---
 
