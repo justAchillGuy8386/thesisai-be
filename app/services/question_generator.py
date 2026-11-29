@@ -90,13 +90,21 @@ class QuestionGeneratorService:
         except Exception as e:
             logger.warning(f"Ollama question generation encountered error: {e}. Falling back to heuristic generator.")
 
-        # 5. Fallback or augment if LLM returned insufficient questions
+        # 5. Deduplicate, balance difficulty quotas, and enforce strict Easy -> Medium -> Hard ordering
+        heuristic_pool = self._build_heuristic_questions(
+            project=project,
+            profile_data=profile_data,
+            chunks=sample_chunks,
+            target_count=target_count,
+        )
+
         if not questions or len(questions) < 6:
             logger.info(f"Using robust heuristic question generator for project #{project_id}.")
-            questions = self._build_heuristic_questions(
-                project=project,
-                profile_data=profile_data,
-                chunks=sample_chunks,
+            questions = heuristic_pool
+        else:
+            questions = self._postprocess_questions(
+                questions=questions,
+                heuristic_pool=heuristic_pool,
                 target_count=target_count,
             )
 
@@ -161,34 +169,52 @@ class QuestionGeneratorService:
         chunks: List[DocumentChunk],
         target_count: int = 12,
     ) -> List[GeneratedQuestionItem]:
-        """Query local Ollama LLM to produce structured question JSON."""
+        """Query local Ollama LLM to produce structured, diverse, difficulty-ordered question JSON."""
+        easy_target = max(3, round(target_count * 0.25))
+        hard_target = max(3, round(target_count * 0.33))
+        medium_target = max(1, target_count - easy_target - hard_target)
+
+        major_str = project.topic or "đào tạo Đại học"
         system_prompt = (
-            "Bạn là Chuyên gia Khảo thí và Giảng viên Thư ký Hội đồng Chấm Đồ Án / Khóa Luận Tốt Nghiệp Đại Học.\n"
-            "Nhiệm vụ của bạn là đọc thông tin đề tài và tài liệu trích dẫn để sinh bộ câu hỏi bảo vệ (~12 câu) "
-            "phân tầng độ khó chuẩn mực học thuật (Dễ: ~3-4 câu, Trung bình: ~5-6 câu, Khó: ~3-4 câu).\n\n"
-            "YÊU CẦU BẮT BUỘC:\n"
-            "1. Phân bổ độ khó (Thang đo tư duy học thuật Bloom):\n"
-            "   - 'easy': Bối cảnh thực tiễn, tính cấp thiết, mục tiêu nghiên cứu, đối tượng thụ hưởng và phạm vi/ranh giới nghiên cứu của đề tài.\n"
-            "   - 'medium': Cơ sở lý thuyết nền tảng, phương pháp luận/công cụ chuyên môn đã áp dụng, quy trình thực nghiệm/mô hình hóa, phân tích số liệu và kết quả đạt được.\n"
-            "   - 'hard': Đánh giá độ tin cậy của phương pháp/mẫu khảo sát, xử lý rủi ro và các tình huống ngoại lệ/biến động thực tế, hạn chế lớn nhất và hướng phát triển tiếp theo.\n"
-            "2. Mỗi câu hỏi PHẢI CÓ:\n"
-            "   - 'order_index': Thứ tự từ 1 đến N\n"
-            "   - 'question_text': Câu hỏi ngắn gọn, sâu sắc, mang phong thái hội đồng phản biện học thuật\n"
-            "   - 'difficulty': 'easy' | 'medium' | 'hard'\n"
-            "   - 'topic_competency': Tên lĩnh vực / năng lực chuyên môn (VD: 'Tổng quan & Tính cấp thiết', 'Phương pháp nghiên cứu', 'Mô hình giải pháp', 'Phân tích dữ liệu', 'Đánh giá & Hạn chế')\n"
-            "   - 'expected_answer_outline': Dàn ý gợi ý 2-3 gạch đầu dòng rõ ràng (- Ý 1...\\n- Ý 2...\\n- Ý 3...), chỉ rõ các luận điểm then chốt sinh viên nên trả lời để đạt điểm tối đa\n"
-            "   - 'source_chunk_ids': Mảng các số nguyên chunk_id có liên quan được cung cấp bên dưới\n"
-            "   - 'recommended_seconds': 120\n"
-            "3. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions', TUYỆT ĐỐI KHÔNG VIẾT CHỮ NÀO KHÁC NGOÀI JSON.\n"
-            "Ví dụ định dạng:\n"
+            f"Bạn là Chuyên gia Khảo thí của Hệ thống Luyện tập Bảo vệ Đồ Án / Khóa Luận Tốt Nghiệp chuyên ngành {major_str}.\n"
+            f"Nhiệm vụ: Đọc thông tin đề tài và các đoạn trích tài liệu để sinh đúng {target_count} câu hỏi bảo vệ bám sát nội dung thực tế của đề tài, "
+            f"xếp THEO ĐÚNG THỨ TỰ độ khó tăng dần: {easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard'.\n\n"
+            "KHUNG 12 KHÍA CẠNH PHÂN BỔ (MỖI CÂU HỎI KHAI THÁC 1 KHÍA CẠNH KHÁC NHAU, KHÔNG TRÙNG Ý):\n"
+            f"- Nhóm 'easy' (Câu 1..{easy_target}):\n"
+            "  + Câu 1: Bối cảnh thực tiễn và tính cấp thiết của đề tài.\n"
+            "  + Câu 2: Mục tiêu cốt lõi và đối tượng thụ hưởng/ứng dụng.\n"
+            "  + Câu 3: Phạm vi nghiên cứu và ranh giới triển khai (nội dung nào làm / chưa làm).\n"
+            f"- Nhóm 'medium' (Câu {easy_target + 1}..{easy_target + medium_target}):\n"
+            "  + Câu 4: Cơ sở lý thuyết & so sánh lý do chọn phương pháp/công cụ chính với phương án thay thế.\n"
+            "  + Câu 5: Thiết kế kiến trúc tổng thể / mô hình nghiên cứu / cấu trúc tổ chức dữ liệu.\n"
+            "  + Câu 6: Luồng xử lý chi tiết của một quy trình nghiệp vụ hoặc bước thực nghiệm trọng tâm.\n"
+            "  + Câu 7: Cơ chế vận hành và vai trò của công cụ/thành phần hỗ trợ cụ thể có trong tài liệu.\n"
+            "  + Câu 8: Cách thức kiểm thử, kiểm chứng số liệu hoặc đo lường đánh giá kết quả đạt được.\n"
+            f"- Nhóm 'hard' (Câu {easy_target + medium_target + 1}..{target_count}):\n"
+            "  + Câu 9: An toàn, bảo mật, độ tin cậy dữ liệu hoặc tuân thủ quy chuẩn chuyên môn.\n"
+            "  + Câu 10: Xử lý ngoại lệ, sai số hoặc sự cố bất thường trong kịch bản thực tế.\n"
+            "  + Câu 11: Hiệu năng, chi phí, khả năng chịu tải/mở rộng hoặc tính khả thi triển khai thực tế.\n"
+            "  + Câu 12: Hạn chế cốt lõi chưa giải quyết triệt để và lộ trình nâng cấp/phát triển tiếp theo.\n\n"
+            "QUY TẮC BẮT BUỘC:\n"
+            "1. Văn phong học thuật trang trọng, xưng 'bạn' (TUYỆT ĐỐI KHÔNG xưng 'mình' hay 'tôi'), tiếng Việt tự nhiên chuẩn chính tả.\n"
+            "2. ĐA DẠNG CÁCH MỞ ĐẦU CÂU HỎI: KHÔNG lặp cùng 1 khuôn câu (tránh lặp 'Lý do tại sao bạn chọn...', 'Bạn có thể...', 'Phân tích và đánh giá...'). "
+            "Hãy xen kẽ tự nhiên: 'Cơ chế ... vận hành ra sao?', 'Điểm khác biệt cốt lõi giữa ... là gì?', 'Khi xảy ra tình huống ..., giải pháp xử lý thế nào?', 'Làm thế nào bạn kiểm chứng...?', 'Rủi ro lớn nhất ở khâu ... là gì?'.\n"
+            "3. Cụ thể hóa bằng tên công cụ, phương pháp, bảng/module, số liệu CÓ THẬT trong tài liệu trích dẫn. Không nhắc lặp lại nguyên tiêu đề dài của đề tài ở mọi câu.\n"
+            "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT có nghĩa dài 2-5 từ phản ánh đúng trọng tâm câu hỏi "
+            "(ví dụ: 'Bối cảnh & Tính cấp thiết', 'Kiến trúc hệ thống', 'Tổ chức dữ liệu', 'Kiểm thử kết quả', 'Bảo mật & Rủi ro'). "
+            "TUYỆT ĐỐI KHÔNG viết mã kiểu Topic_Competency_01 hay dùng chung 1 nhãn cho nhiều câu.\n"
+            "5. Trường 'expected_answer_outline': Dàn ý gợi ý ngắn gọn 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...).\n"
+            "6. Trường 'source_chunk_ids': Mảng số nguyên chunk_id CÓ THẬT trong danh sách CHUNKS bên dưới (mỗi câu ưu tiên trích chunk đúng nội dung của câu đó).\n"
+            f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' gồm ĐỦ {target_count} phần tử, TUYỆT ĐỐI KHÔNG VIẾT CHỮ NÀO KHÁC NGOÀI JSON.\n"
+            "Định dạng JSON:\n"
             "{\n"
             '  "questions": [\n'
             '    {\n'
             '      "order_index": 1,\n'
-            '      "question_text": "Mục tiêu nghiên cứu chính của đề tài là gì và giải pháp bạn xây dựng giải quyết bài toán thực tế nào?",\n'
+            '      "question_text": "Bối cảnh thực tiễn nào khiến bài toán này trở nên cấp thiết và cần giải quyết?",\n'
             '      "difficulty": "easy",\n'
-            '      "topic_competency": "Tổng quan đề tài",\n'
-            '      "expected_answer_outline": "- Nêu rõ bối cảnh thực tế và lý do lựa chọn nghiên cứu đề tài.\\n- Trình bày 2-3 mục tiêu cốt lõi mà nghiên cứu/sản phẩm đã hoàn thành.\\n- Khẳng định giá trị thực tiễn mang lại cho đối tượng thụ hưởng.",\n'
+            '      "topic_competency": "Bối cảnh & Tính cấp thiết",\n'
+            '      "expected_answer_outline": "- Trình bày bất cập thực tế hiện nay.\\n- Khẳng định ý nghĩa ứng dụng của đề tài.",\n'
             '      "source_chunk_ids": [101],\n'
             '      "recommended_seconds": 120\n'
             '    }\n'
@@ -209,21 +235,22 @@ class QuestionGeneratorService:
             if profile_data.objectives:
                 context_parts.append(f"Mục tiêu: {'; '.join(profile_data.objectives)}")
             if profile_data.methodology_and_tech:
-                context_parts.append(f"Kiến trúc & Công nghệ: {'; '.join(profile_data.methodology_and_tech)}")
+                context_parts.append(f"Phương pháp & Công cụ: {'; '.join(profile_data.methodology_and_tech)}")
             if profile_data.defense_weaknesses:
                 context_parts.append(f"Điểm yếu tiềm ẩn: {'; '.join(profile_data.defense_weaknesses)}")
 
         context_parts.append("\n=== CÁC ĐOẠN TRÍCH TÀI LIỆU CĂN CỨ (CHUNKS) ===")
-        valid_chunk_ids = []
+        valid_chunk_ids = set()
         for c in chunks:
-            valid_chunk_ids.append(c.id)
+            valid_chunk_ids.add(c.id)
             preview = (c.text or "").replace("\n", " ")[:200]
             context_parts.append(f"- [Chunk #{c.id} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}...")
 
         user_content = (
             f"{chr(10).join(context_parts)}\n\n"
-            f"Hãy sinh đúng {target_count} câu hỏi phản biện bảo vệ (khoảng 3-4 câu easy, 5-6 câu medium, 3-4 câu hard) "
-            f"dưới dạng JSON hợp lệ."
+            f"Hãy sinh đúng {target_count} câu hỏi bảo vệ theo đúng thứ tự: "
+            f"{easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard', "
+            f"đa dạng cách đặt câu hỏi, không trùng ý, đặt 'topic_competency' sát nội dung từng câu, dưới dạng JSON hợp lệ."
         )
 
         payload = {
@@ -234,7 +261,8 @@ class QuestionGeneratorService:
             ],
             "stream": False,
             "options": {
-                "temperature": 0.8,
+                "temperature": 0.65,
+                "repeat_penalty": 1.1,
                 "num_predict": 2200,
             },
         }
@@ -264,21 +292,40 @@ class QuestionGeneratorService:
                 else:
                     difficulty = QuestionDifficulty.MEDIUM
 
-                # Sanitize source_chunk_ids
+                # Sanitize source_chunk_ids against actual provided chunk IDs
                 c_ids = item.get("source_chunk_ids", [])
-                clean_chunk_ids = [int(cid) for cid in c_ids if isinstance(cid, (int, str)) and str(cid).isdigit()]
-                if not clean_chunk_ids:
-                    # Default to closest chunk from provided sample
-                    clean_chunk_ids = [chunks[0].id] if chunks else []
+                clean_chunk_ids = [
+                    int(cid)
+                    for cid in c_ids
+                    if isinstance(cid, (int, str))
+                    and str(cid).isdigit()
+                    and (not valid_chunk_ids or int(cid) in valid_chunk_ids)
+                ]
+                if not clean_chunk_ids and chunks:
+                    # Fallback proportionally across sample chunks by order
+                    fallback_idx = len(validated_items) % len(chunks)
+                    clean_chunk_ids = [chunks[fallback_idx].id]
+
+                q_text = str(item.get("question_text") or "").strip()
+                # Ensure clean academic phrasing: remove accidental informal self-reference
+                q_text = re.sub(r"\b[Mm]ình (?:cần|muốn)\b", "Cần", q_text)
+
+                raw_topic = str(item.get("topic_competency") or "").strip()
+                topic_label = self._sanitize_topic_competency(raw_topic, q_text, difficulty)
+                outline_text = str(item.get("expected_answer_outline") or "").strip()
+                raw_order = item.get("order_index")
+                order_idx = int(raw_order) if isinstance(raw_order, (int, str)) and str(raw_order).isdigit() else (len(validated_items) + 1)
+                raw_secs = item.get("recommended_seconds")
+                rec_secs = int(raw_secs) if isinstance(raw_secs, (int, str)) and str(raw_secs).isdigit() else 120
 
                 q_item = GeneratedQuestionItem(
-                    order_index=int(item.get("order_index", len(validated_items) + 1)),
-                    question_text=str(item.get("question_text", "")).strip(),
+                    order_index=order_idx,
+                    question_text=q_text,
                     difficulty=difficulty,
-                    topic_competency=str(item.get("topic_competency", "Kiến thức chuyên môn")).strip(),
-                    expected_answer_outline=str(item.get("expected_answer_outline", "")).strip(),
+                    topic_competency=topic_label,
+                    expected_answer_outline=outline_text,
                     source_chunk_ids=clean_chunk_ids,
-                    recommended_seconds=int(item.get("recommended_seconds", 120)),
+                    recommended_seconds=rec_secs,
                 )
                 if q_item.question_text and len(q_item.question_text) > 10:
                     validated_items.append(q_item)
@@ -286,6 +333,201 @@ class QuestionGeneratorService:
                 logger.warning(f"Error parsing question item: {parse_err}")
 
         return validated_items
+
+    def _sanitize_topic_competency(
+        self,
+        raw_topic: str,
+        question_text: str,
+        difficulty: QuestionDifficulty,
+    ) -> str:
+        """
+        Validate LLM-provided topic_competency; replace placeholder IDs (e.g. Topic_Competency_01)
+        or overly generic/empty values with an accurate Vietnamese topic derived from question_text.
+        """
+        cleaned = (raw_topic or "").strip()
+        is_placeholder = (
+            not cleaned
+            or len(cleaned) < 3
+            or len(cleaned) > 60
+            or bool(re.search(r"topic[_\s-]*competency|chủ đề\s*\d+|nhãn chủ đề|<[^>]+>|^\d+$", cleaned, re.IGNORECASE))
+        )
+        if not is_placeholder:
+            return cleaned
+
+        q_lower = (question_text or "").lower()
+        keyword_map = [
+            (("bảo mật", "xác thực", "phân quyền", "mã hóa", "an toàn", "tuân thủ"), "An toàn & Bảo mật"),
+            (("kiểm thử", "test", "kiểm chứng", "đo lường", "tiêu chí", "kpi"), "Kiểm thử & Kiểm chứng"),
+            (("hiệu năng", "hiệu suất", "mở rộng", "chịu tải", "chi phí", "scalability"), "Hiệu năng & Mở rộng"),
+            (("cơ sở dữ liệu", "mysql", "sql", "nosql", "dữ liệu", "khảo sát", "số liệu"), "Thiết kế & Xử lý dữ liệu"),
+            (("kiến trúc", "mô hình", "mvc", "module", "thiết kế"), "Kiến trúc & Mô hình"),
+            (("rủi ro", "ngoại lệ", "sự cố", "sai số", "biến động"), "Rủi ro & Xử lý ngoại lệ"),
+            (("hạn chế", "điểm yếu", "phát triển", "nâng cấp", "cải tiến"), "Hạn chế & Hướng phát triển"),
+            (("phạm vi", "giới hạn", "ranh giới"), "Phạm vi nghiên cứu"),
+            (("mục tiêu", "cấp thiết", "bối cảnh", "đối tượng"), "Mục tiêu & Tính cấp thiết"),
+            (("quy trình", "luồng", "nghiệp vụ", "thực nghiệm"), "Quy trình nghiệp vụ"),
+            (("cloudinary", "phpmyadmin", "laravel", "framework", "công nghệ", "công cụ", "so sánh", "phương pháp"), "Phương pháp & Công cụ"),
+        ]
+        for keys, label in keyword_map:
+            if any(k in q_lower for k in keys):
+                return label
+
+        if difficulty == QuestionDifficulty.EASY:
+            return "Tổng quan đề tài"
+        if difficulty == QuestionDifficulty.HARD:
+            return "Phản biện & Đánh giá sâu"
+        return "Nội dung chuyên môn"
+
+    def _question_content_tokens(self, text: str) -> set:
+        """Extract normalized meaningful words from a question for near-duplicate detection."""
+        core_text = (text or "").lower()
+        # Strip parenthetical example lists "(ví dụ: ...)" while keeping technical acronyms like "(ORM)", "(API)"
+        core_text = re.sub(r"\(\s*(?:ví dụ|vd|chẳng hạn|bao gồm)[^)]*\)", " ", core_text)
+        # Strip common boilerplate question-opener phrases without corrupting nouns like "mô hình" / "quy trình"
+        boilerplate_phrases = (
+            "bạn có thể", "trình bày", "mô tả", "giải thích", "cho biết",
+            "như thế nào", "ra sao", "phân tích", "đánh giá", "tổng hợp",
+            "sử dụng", "cụ thể", "vui lòng", "chia sẻ",
+            "lý do gì", "lý do tại sao", "tại sao", "vì sao", "thúc đẩy",
+            "lựa chọn", "dựa trên", "trong dự án", "trong giải pháp",
+            "trong ứng dụng", "hệ thống ứng dụng",
+        )
+        for phrase in boilerplate_phrases:
+            core_text = core_text.replace(phrase, " ")
+
+        stopwords = {
+            "bạn", "có", "thể", "hãy", "và", "về", "việc", "các", "những", "của",
+            "trong", "hệ", "thống", "đề", "tài", "đồ", "án", "này", "là", "gì",
+            "được", "đã", "để", "một", "cách", "rõ", "hơn", "tại", "vì", "khi",
+            "với", "từ", "đến", "làm", "nêu", "chọn", "giải", "pháp", "dự", "ứng", "dụng",
+        }
+        tokens = re.findall(r"\w{2,}", core_text)
+        return {t for t in tokens if t not in stopwords}
+
+    def _is_near_duplicate(
+        self,
+        candidate_text: str,
+        existing_token_sets: List[set],
+        jaccard_threshold: float = 0.55,
+        overlap_threshold: float = 0.78,
+    ) -> bool:
+        """
+        Return True if candidate question has high lexical overlap with an existing question.
+        Uses both Jaccard similarity and Szymkiewicz-Simpson overlap coefficient so that
+        parenthetical/extended variations and short subset paraphrases are also caught
+        without false-positiving on distinct questions sharing a domain term.
+        """
+        cand_tokens = self._question_content_tokens(candidate_text)
+        if not cand_tokens:
+            return False
+        for existing in existing_token_sets:
+            if not existing:
+                continue
+            intersection = len(cand_tokens & existing)
+            union = len(cand_tokens | existing)
+            min_len = min(len(cand_tokens), len(existing))
+            if union > 0 and (intersection / union) >= jaccard_threshold:
+                return True
+            if min_len >= 4 and (intersection / min_len) >= overlap_threshold:
+                return True
+            if 2 <= min_len <= 3 and intersection == min_len:
+                return True
+        return False
+
+    def _postprocess_questions(
+        self,
+        questions: List[GeneratedQuestionItem],
+        heuristic_pool: List[GeneratedQuestionItem],
+        target_count: int = 12,
+    ) -> List[GeneratedQuestionItem]:
+        """
+        1. Remove near-duplicate questions within the same session.
+        2. Enforce balanced difficulty quotas (e.g., 3 Easy, 5 Medium, 4 Hard for 12 questions)
+           by topping up under-represented tiers from the universal heuristic pool if needed.
+        3. Strictly sort Easy -> Medium -> Hard before contiguous re-indexing.
+        """
+        # Step 1: Deduplicate LLM questions
+        deduped: List[GeneratedQuestionItem] = []
+        seen_token_sets: List[set] = []
+        for q in questions:
+            if not self._is_near_duplicate(q.question_text, seen_token_sets):
+                deduped.append(q)
+                seen_token_sets.append(self._question_content_tokens(q.question_text))
+
+        # Step 2: Bucket by difficulty
+        buckets: Dict[QuestionDifficulty, List[GeneratedQuestionItem]] = {
+            QuestionDifficulty.EASY: [],
+            QuestionDifficulty.MEDIUM: [],
+            QuestionDifficulty.HARD: [],
+        }
+        for q in deduped:
+            buckets[q.difficulty].append(q)
+
+        # Ideal targets & minimum floors (for 12 -> targets 3/5/4, mins 3/4/3)
+        easy_target = max(1, round(target_count * 0.25))
+        hard_target = max(1, round(target_count * 0.33))
+        med_target = max(1, target_count - easy_target - hard_target)
+
+        min_easy = easy_target
+        min_hard = max(1, round(target_count * 0.25))
+        min_med = max(1, min(med_target, target_count - min_easy - hard_target))
+
+        # Top up any under-represented tier from the universal heuristic pool
+        tier_mins = [
+            (QuestionDifficulty.EASY, min_easy),
+            (QuestionDifficulty.MEDIUM, min_med),
+            (QuestionDifficulty.HARD, min_hard),
+        ]
+        for tier, min_needed in tier_mins:
+            if len(buckets[tier]) < min_needed:
+                for hq in heuristic_pool:
+                    if hq.difficulty == tier and len(buckets[tier]) < min_needed:
+                        if not self._is_near_duplicate(hq.question_text, seen_token_sets):
+                            buckets[tier].append(hq)
+                            seen_token_sets.append(self._question_content_tokens(hq.question_text))
+
+        # Top up total count if deduplication left fewer than target_count
+        total_now = sum(len(v) for v in buckets.values())
+        if total_now < target_count:
+            for hq in heuristic_pool:
+                if total_now >= target_count:
+                    break
+                if not self._is_near_duplicate(hq.question_text, seen_token_sets):
+                    buckets[hq.difficulty].append(hq)
+                    seen_token_sets.append(self._question_content_tokens(hq.question_text))
+                    total_now += 1
+
+        # If over target_count, trim from the tier with the largest surplus over its target
+        targets = {
+            QuestionDifficulty.EASY: easy_target,
+            QuestionDifficulty.MEDIUM: med_target,
+            QuestionDifficulty.HARD: hard_target,
+        }
+        while sum(len(v) for v in buckets.values()) > target_count:
+            trim_tier = max(
+                (QuestionDifficulty.MEDIUM, QuestionDifficulty.HARD, QuestionDifficulty.EASY),
+                key=lambda t: (len(buckets[t]) - targets[t], len(buckets[t])),
+            )
+            if buckets[trim_tier]:
+                buckets[trim_tier].pop()
+            else:
+                break
+
+        # Combine strictly Easy -> Medium -> Hard
+        ordered = (
+            buckets[QuestionDifficulty.EASY]
+            + buckets[QuestionDifficulty.MEDIUM]
+            + buckets[QuestionDifficulty.HARD]
+        )
+
+        # Final guaranteed sort: Easy (0) -> Medium (1) -> Hard (2)
+        rank = {
+            QuestionDifficulty.EASY: 0,
+            QuestionDifficulty.MEDIUM: 1,
+            QuestionDifficulty.HARD: 2,
+        }
+        ordered.sort(key=lambda item: rank.get(item.difficulty, 1))
+        return ordered[:target_count]
 
     def _build_heuristic_questions(
         self,
@@ -301,9 +543,24 @@ class QuestionGeneratorService:
         title = project.title
         major = project.topic or "chuyên ngành"
         method_list = profile_data.methodology_and_tech if profile_data and profile_data.methodology_and_tech else []
-        method_str = ", ".join(method_list[:3]) if method_list else "phương pháp luận và công cụ chuyên ngành đã lựa chọn"
+        short_methods: List[str] = []
+        for m in method_list[:3]:
+            cleaned_m = m.strip().rstrip(".")
+            if ":" in cleaned_m and len(cleaned_m) > 45:
+                cleaned_m = cleaned_m.split(":", 1)[0].strip()
+            if cleaned_m:
+                short_methods.append(cleaned_m)
+        method_str = (
+            f"các phương pháp và công cụ cốt lõi ({', '.join(short_methods)})"
+            if short_methods
+            else "phương pháp luận và công cụ chuyên ngành đã lựa chọn"
+        )
         weakness_list = profile_data.defense_weaknesses if profile_data and profile_data.defense_weaknesses else []
-        weakness_str = weakness_list[0] if weakness_list else "phạm vi dữ liệu khảo sát và điều kiện kiểm thử thực tế"
+        weakness_str = (
+            weakness_list[0].strip().rstrip(".")
+            if weakness_list
+            else "phạm vi dữ liệu khảo sát và điều kiện kiểm thử thực tế"
+        )
 
         chunk_ids = [c.id for c in chunks]
         c_p1 = chunk_ids[:2] if len(chunk_ids) >= 2 else chunk_ids
