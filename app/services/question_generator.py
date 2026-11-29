@@ -203,9 +203,9 @@ class QuestionGeneratorService:
             "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT có nghĩa dài 2-5 từ phản ánh đúng trọng tâm câu hỏi "
             "(ví dụ: 'Bối cảnh & Tính cấp thiết', 'Kiến trúc hệ thống', 'Tổ chức dữ liệu', 'Kiểm thử kết quả', 'Bảo mật & Rủi ro'). "
             "TUYỆT ĐỐI KHÔNG viết mã kiểu Topic_Competency_01 hay dùng chung 1 nhãn cho nhiều câu.\n"
-            "5. Trường 'expected_answer_outline': Dàn ý gợi ý ngắn gọn 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...).\n"
+            "5. Trường 'expected_answer_outline' (BẮT BUỘC KHÔNG ĐƯỢC BỎ TRỐNG): Với MỌI câu hỏi, phải ghi dàn ý gợi ý gồm 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...\\n- Ý 3...) nêu rõ các luận điểm cốt lõi cần trả lời.\n"
             "6. Trường 'source_chunk_ids': Mảng số nguyên chunk_id CÓ THẬT trong danh sách CHUNKS bên dưới (mỗi câu ưu tiên trích chunk đúng nội dung của câu đó).\n"
-            f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' gồm ĐỦ {target_count} phần tử, TUYỆT ĐỐI KHÔNG VIẾT CHỮ NÀO KHÁC NGOÀI JSON.\n"
+            f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' gồm ĐỦ {target_count} phần tử, mỗi phần tử có ĐẦY ĐỦ tất cả các trường (kể cả 'expected_answer_outline'). TUYỆT ĐỐI KHÔNG VIẾT CHỮ NÀO KHÁC NGOÀI JSON.\n"
             "Định dạng JSON:\n"
             "{\n"
             '  "questions": [\n'
@@ -250,7 +250,8 @@ class QuestionGeneratorService:
             f"{chr(10).join(context_parts)}\n\n"
             f"Hãy sinh đúng {target_count} câu hỏi bảo vệ theo đúng thứ tự: "
             f"{easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard', "
-            f"đa dạng cách đặt câu hỏi, không trùng ý, đặt 'topic_competency' sát nội dung từng câu, dưới dạng JSON hợp lệ."
+            f"đa dạng cách đặt câu hỏi, không trùng ý, đặt 'topic_competency' sát nội dung từng câu, "
+            f"và BẮT BUỘC điền đầy đủ 'expected_answer_outline' (2-3 gạch đầu dòng) cho TẤT CẢ {target_count} câu, dưới dạng JSON hợp lệ."
         )
 
         payload = {
@@ -263,7 +264,7 @@ class QuestionGeneratorService:
             "options": {
                 "temperature": 0.65,
                 "repeat_penalty": 1.1,
-                "num_predict": 2200,
+                "num_predict": 2800,
             },
         }
 
@@ -282,6 +283,7 @@ class QuestionGeneratorService:
         raw_questions = parsed_data.get("questions", [])
         validated_items: List[GeneratedQuestionItem] = []
 
+        chunks_by_id = {c.id: c for c in chunks}
         for item in raw_questions:
             try:
                 diff_str = str(item.get("difficulty", "medium")).lower().strip()
@@ -312,7 +314,14 @@ class QuestionGeneratorService:
 
                 raw_topic = str(item.get("topic_competency") or "").strip()
                 topic_label = self._sanitize_topic_competency(raw_topic, q_text, difficulty)
-                outline_text = str(item.get("expected_answer_outline") or "").strip()
+                matched_chunks = [chunks_by_id[cid] for cid in clean_chunk_ids if cid in chunks_by_id]
+                outline_text = self._extract_and_normalize_outline(
+                    item=item,
+                    question_text=q_text,
+                    topic_competency=topic_label,
+                    difficulty=difficulty,
+                    matched_chunks=matched_chunks,
+                )
                 raw_order = item.get("order_index")
                 order_idx = int(raw_order) if isinstance(raw_order, (int, str)) and str(raw_order).isdigit() else (len(validated_items) + 1)
                 raw_secs = item.get("recommended_seconds")
@@ -377,6 +386,133 @@ class QuestionGeneratorService:
         if difficulty == QuestionDifficulty.HARD:
             return "Phản biện & Đánh giá sâu"
         return "Nội dung chuyên môn"
+
+    def _extract_and_normalize_outline(
+        self,
+        item: Dict[str, Any],
+        question_text: str,
+        topic_competency: str,
+        difficulty: QuestionDifficulty,
+        matched_chunks: List[DocumentChunk],
+    ) -> str:
+        """
+        Extract expected_answer_outline (supporting key aliases & list values from small LLMs)
+        and fall back to a concise, topic-aligned 3-bullet outline if the LLM omitted it.
+        """
+        raw_val = None
+        for key in (
+            "expected_answer_outline",
+            "answer_outline",
+            "expected_outline",
+            "outline",
+            "suggested_answer",
+            "key_points",
+            "expected_answer",
+        ):
+            val = item.get(key)
+            if val is not None and val != "" and val != []:
+                raw_val = val
+                break
+
+        outline_str = ""
+        if isinstance(raw_val, list):
+            lines = []
+            for entry in raw_val:
+                text = str(entry or "").strip().lstrip("-•* ").strip()
+                if text:
+                    lines.append(f"- {text}")
+            outline_str = "\n".join(lines)
+        elif isinstance(raw_val, str):
+            normalized = raw_val.replace("\\n", "\n").strip()
+            lines = [ln.strip() for ln in normalized.splitlines() if ln.strip()]
+            if len(lines) > 1:
+                outline_str = "\n".join(
+                    ln if ln.startswith(("-", "•", "*")) else f"- {ln}" for ln in lines
+                )
+            elif lines:
+                outline_str = lines[0]
+
+        is_placeholder = (
+            not outline_str
+            or len(outline_str) < 20
+            or bool(re.search(r"<[^>]+>|expected_answer_outline", outline_str, re.IGNORECASE))
+        )
+        if not is_placeholder:
+            return outline_str
+
+        # Fallback: generate a concise 3-bullet academic outline aligned to the question & matched chunk
+        q_lower = (question_text or "").lower()
+        chunk_hint = ""
+        if matched_chunks:
+            first = matched_chunks[0]
+            parts = []
+            if first.section_title:
+                parts.append(f"mục '{first.section_title}'")
+            if first.page_number:
+                parts.append(f"trang/slide {first.page_number}")
+            if parts:
+                chunk_hint = f" (đối chiếu tài liệu tại {', '.join(parts)})"
+
+        if any(k in q_lower for k in ("bảo mật", "xác thực", "phân quyền", "an toàn", "mã hóa", "tuân thủ")):
+            return (
+                f"- Trình bày cụ thể cơ chế bảo vệ, xác thực hoặc quy chuẩn an toàn đã áp dụng trong đề tài{chunk_hint}.\n"
+                "- Giải thích cách ngăn chặn các mối đe dọa, truy cập trái phép hoặc sai lệch dữ liệu trọng yếu.\n"
+                "- Nêu rõ cách kiểm chứng mức độ an toàn và điểm cần gia cố thêm trong thực tế."
+            )
+        if any(k in q_lower for k in ("kiểm thử", "kiểm chứng", "đo lường", "test", "khả thi")):
+            return (
+                f"- Nêu rõ phương pháp kiểm thử/kiểm chứng và bộ tiêu chí đánh giá đã sử dụng{chunk_hint}.\n"
+                "- Trình bày số liệu kết quả thực nghiệm hoặc kịch bản kiểm tra tiêu biểu đã đạt được.\n"
+                "- Nhận xét khách quan về độ tin cậy của kết quả và các trường hợp biên chưa bao phủ hết."
+            )
+        if any(k in q_lower for k in ("hiệu năng", "hiệu suất", "chi phí", "mở rộng", "chịu tải")):
+            return (
+                f"- Đánh giá hiệu năng, chi phí vận hành hoặc khả năng mở rộng dựa trên dữ liệu thực tế của đề tài{chunk_hint}.\n"
+                "- Chỉ ra điểm nghẽn tiềm ẩn khi quy mô sử dụng hoặc tải dữ liệu tăng cao.\n"
+                "- Đề xuất giải pháp tối ưu tài nguyên và phương án nâng cấp khả năng chịu tải."
+            )
+        if any(k in q_lower for k in ("cơ sở dữ liệu", "mysql", "dữ liệu", "số liệu", "chuẩn hóa", "toàn vẹn")):
+            return (
+                f"- Mô tả cấu trúc tổ chức dữ liệu, mối quan hệ chính và quy tắc đảm bảo tính toàn vẹn{chunk_hint}.\n"
+                "- Giải thích lý do thiết kế mô hình dữ liệu phù hợp với bài toán nghiệp vụ và nhu cầu truy vấn.\n"
+                "- Nêu cách xử lý bất thường, sao lưu hoặc tránh dư thừa/xung đột dữ liệu."
+            )
+        if any(k in q_lower for k in ("rủi ro", "ngoại lệ", "sự cố", "sai số")):
+            return (
+                f"- Chỉ rõ 1-2 tình huống rủi ro hoặc ngoại lệ nghiêm trọng nhất có thể phát sinh{chunk_hint}.\n"
+                "- Trình bày cơ chế phát hiện sớm, cô lập lỗi và phương án khắc phục/phục hồi an toàn.\n"
+                "- Đánh giá mức độ chủ động của giải pháp phòng ngừa hiện tại."
+            )
+        if any(k in q_lower for k in ("hạn chế", "điểm yếu", "phát triển", "nâng cấp", "cải tiến")):
+            return (
+                f"- Thẳng thắn chỉ ra 1-2 hạn chế cốt lõi mà đề tài chưa giải quyết triệt để{chunk_hint}.\n"
+                "- Phân tích nguyên nhân khách quan (thời gian, nguồn lực, phạm vi dữ liệu).\n"
+                "- Đề xuất lộ trình nâng cấp cụ thể, khả thi cho giai đoạn tiếp theo."
+            )
+        if any(k in q_lower for k in ("phạm vi", "giới hạn", "thiếu", "ranh giới")):
+            return (
+                f"- Xác định rõ ranh giới nghiên cứu/triển khai về đối tượng, chức năng và bối cảnh áp dụng{chunk_hint}.\n"
+                "- Liệt kê các hạng mục trọng tâm đã hoàn thành đúng mục tiêu.\n"
+                "- Nêu rõ các phần chưa thực hiện nằm ngoài phạm vi và lý do giới hạn."
+            )
+        if any(k in q_lower for k in ("bối cảnh", "cấp thiết", "mục tiêu", "thụ hưởng", "đối tượng")):
+            return (
+                f"- Trình bày bối cảnh thực tế và vấn đề tồn đọng thúc đẩy việc thực hiện đề tài{chunk_hint}.\n"
+                "- Nêu rõ 2-3 mục tiêu cốt lõi và nhóm đối tượng trực tiếp hưởng lợi.\n"
+                "- Khẳng định giá trị ứng dụng và ý nghĩa khoa học/thực tiễn của kết quả đạt được."
+            )
+        if any(k in q_lower for k in ("so sánh", "tại sao", "vì sao", "lựa chọn", "công cụ", "công nghệ", "phương pháp", "kiến trúc")):
+            return (
+                f"- Giải thích căn cứ lựa chọn phương pháp/công cụ hoặc kiến trúc dựa trên yêu cầu cốt lõi của đề tài{chunk_hint}.\n"
+                "- So sánh ưu và nhược điểm so với 1-2 phương án thay thế phổ biến trong ngành.\n"
+                "- Chứng minh sự phù hợp thông qua kết quả áp dụng thực tế trong báo cáo."
+            )
+
+        return (
+            f"- Trả lời trực tiếp vào trọng tâm chủ đề '{topic_competency}' với dẫn chứng cụ thể từ đề tài{chunk_hint}.\n"
+            "- Phân tích rõ cơ chế/quy trình thực hiện và lý do lựa chọn phương án của bạn.\n"
+            "- Đánh giá ngắn gọn ưu điểm đạt được cùng lưu ý quan trọng khi áp dụng thực tế."
+        )
 
     def _question_content_tokens(self, text: str) -> set:
         """Extract normalized meaningful words from a question for near-duplicate detection."""
