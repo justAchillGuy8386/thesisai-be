@@ -184,6 +184,7 @@ def list_project_practice_sessions(
                 knowledge_profile_version=s.knowledge_profile_version,
                 total_questions=total_q,
                 answered_questions=ans_q,
+                has_lecturer_note=bool((s.lecturer_note or "").strip()),
                 started_at=s.started_at,
                 ended_at=s.ended_at,
             )

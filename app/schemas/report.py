@@ -61,11 +61,15 @@ class SessionReportResponse(BaseModel):
     project_id: int
     project_title: str
     project_topic: Optional[str] = None
+    student_name: Optional[str] = None
+    student_email: Optional[str] = None
     mode: str
     status: str  # in_progress | completed | partial_failed | cancelled
     knowledge_profile_version: int
     started_at: datetime
     ended_at: Optional[datetime] = None
+    lecturer_note: Optional[str] = None
+    lecturer_note_updated_at: Optional[datetime] = None
 
     # Completion & duration metrics
     total_questions: int = 0

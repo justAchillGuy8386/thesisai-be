@@ -157,6 +157,47 @@ class DocumentService:
             active_version=active_ver,
         )
 
+    def get_document_for_download(
+        self,
+        db: Session,
+        project_id: int,
+        document_id: int,
+        current_user: User,
+    ) -> tuple[Path, Document]:
+        """Validate ownership/supervisor access and resolve physical file path for download."""
+        project = project_repo.get_by_id(db, project_id)
+        if not project:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Không tìm thấy đề tài đồ án tốt nghiệp.",
+            )
+
+        is_owner = project.student_id == current_user.id
+        is_supervisor = project.supervisor_id == current_user.id
+        is_admin = current_user.role == "admin"
+
+        if not (is_owner or is_supervisor or is_admin):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bạn không có quyền tải tài liệu của đề tài này.",
+            )
+
+        document = document_repo.get_by_id(db, document_id)
+        if not document or document.project_id != project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Không tìm thấy tài liệu yêu cầu.",
+            )
+
+        abs_path = storage_provider.get_file_path(document.storage_path)
+        if not abs_path or not abs_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Tệp tài liệu vật lý không còn tồn tại trên máy chủ.",
+            )
+
+        return abs_path, document
+
     def delete_document(
         self,
         db: Session,

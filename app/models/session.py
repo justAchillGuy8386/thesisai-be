@@ -1,6 +1,6 @@
-﻿from datetime import datetime
+from datetime import datetime
 from typing import Optional, List
-from sqlalchemy import String, Integer, DateTime, ForeignKey
+from sqlalchemy import String, Text, Integer, DateTime, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.session import Base
 
@@ -18,6 +18,9 @@ class PracticeSession(Base):
     status: Mapped[str] = mapped_column(String(50), default="in_progress", nullable=False)
     # Version of knowledge profile bound to this session
     knowledge_profile_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # Optional quick feedback note from supervising lecturer (Phase 11)
+    lecturer_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lecturer_note_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     started_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)

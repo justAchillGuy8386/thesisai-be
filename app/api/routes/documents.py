@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, UploadFile, File, BackgroundTasks, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -58,6 +59,33 @@ def list_documents(
         db=db,
         project_id=project_id,
         current_user=current_user,
+    )
+
+
+@router.get(
+    "/{document_id}/download",
+    summary="Tải hoặc xem tệp tài liệu gốc của đồ án (Sinh viên & Giảng viên hướng dẫn)",
+)
+def download_document(
+    project_id: int,
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Trả về tệp tài liệu gốc (PDF, DOCX, PPTX) cho sinh viên sở hữu đề tài
+    hoặc giảng viên được phân công hướng dẫn.
+    """
+    abs_path, document = document_service.get_document_for_download(
+        db=db,
+        project_id=project_id,
+        document_id=document_id,
+        current_user=current_user,
+    )
+    return FileResponse(
+        path=str(abs_path),
+        media_type=document.mime_type or "application/octet-stream",
+        filename=document.original_filename,
     )
 
 

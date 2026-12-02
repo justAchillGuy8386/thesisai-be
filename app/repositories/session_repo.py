@@ -91,6 +91,17 @@ class SessionRepository:
     def count_by_project_id(self, db: Session, project_id: int) -> int:
         return db.query(PracticeSession).filter(PracticeSession.project_id == project_id).count()
 
+    def count_noted_by_project_id(self, db: Session, project_id: int) -> int:
+        return (
+            db.query(PracticeSession)
+            .filter(
+                PracticeSession.project_id == project_id,
+                PracticeSession.lecturer_note.isnot(None),
+                PracticeSession.lecturer_note != "",
+            )
+            .count()
+        )
+
     def get_session_number(
         self, db: Session, project_id: int, session_id: int
     ) -> int:
@@ -110,6 +121,20 @@ class SessionRepository:
         session.status = status
         if status in ("completed", "partial_failed", "cancelled"):
             session.ended_at = datetime.utcnow()
+        db.commit()
+        db.refresh(session)
+        return session
+
+    def update_lecturer_note(
+        self, db: Session, session: PracticeSession, note: Optional[str]
+    ) -> PracticeSession:
+        cleaned = note.strip() if isinstance(note, str) else ""
+        if cleaned:
+            session.lecturer_note = cleaned
+            session.lecturer_note_updated_at = datetime.utcnow()
+        else:
+            session.lecturer_note = None
+            session.lecturer_note_updated_at = None
         db.commit()
         db.refresh(session)
         return session

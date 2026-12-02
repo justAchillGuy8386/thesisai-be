@@ -27,6 +27,7 @@ class PracticeSessionListItemResponse(BaseModel):
     knowledge_profile_version: int
     total_questions: int = 0
     answered_questions: int = 0
+    has_lecturer_note: bool = False
     started_at: datetime
     ended_at: Optional[datetime] = None
 
