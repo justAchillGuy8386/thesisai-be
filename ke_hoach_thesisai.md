@@ -377,8 +377,8 @@ Sinh viên bấm Nộp câu 1
 2. Tính năng phản hồi nhanh (Optional): Giảng viên có thể xem transcript và để lại ghi chú ngắn cho sinh viên.
 
 #### Tiêu chí hoàn thành:
-- [ ] Giảng viên xem đúng danh sách sinh viên được phân công.
-- [ ] Xem được báo cáo kết quả luyện tập của sinh viên.
+- [x] Giảng viên xem đúng danh sách sinh viên được phân công.
+- [x] Xem được báo cáo kết quả luyện tập của sinh viên.
 
 ---
 

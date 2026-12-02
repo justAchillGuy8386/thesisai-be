@@ -125,40 +125,191 @@ class QuestionGeneratorService:
             hard_count=hard_cnt,
         )
 
+    def _is_non_substantive_chunk(self, chunk: DocumentChunk) -> bool:
+        """
+        Identify front-matter, table-of-contents, list-of-figures/tables, appendix captions,
+        reference lists, or caption-only chunks that do not contain askable thesis content.
+        """
+        raw_text = (chunk.text or "").strip()
+        clean_text = re.sub(r"\s+", " ", raw_text)
+        if len(clean_text) < 120:
+            return True
+
+        text_lower = clean_text.lower()
+        section_lower = (chunk.section_title or "").strip().lower()
+
+        # 1. Explicit front/back-matter headings
+        noise_sections = (
+            "mục lục",
+            "danh mục hình",
+            "danh mục các hình",
+            "danh mục bảng",
+            "danh mục các bảng",
+            "danh mục chữ viết tắt",
+            "danh mục từ viết tắt",
+            "danh mục ký hiệu",
+            "lời cam đoan",
+            "lời cảm ơn",
+            "tài liệu tham khảo",
+            "references",
+            "phụ lục",
+        )
+        if any(ns in section_lower for ns in noise_sections):
+            return True
+
+        # 2. Dotted TOC leaders (".... 64")
+        if len(re.findall(r"\.{4,}", clean_text)) >= 2:
+            return True
+
+        # 3. Dense list of figures / tables / diagrams (e.g. "Hình 2.11 ... 48 Hình 2.12 ... 49")
+        fig_table_refs = re.findall(
+            r"(?:hình|bảng|sơ đồ|biểu đồ)\s+(?:pl)?\d+(?:\.\d+)*",
+            text_lower,
+        )
+        if len(fig_table_refs) >= 3:
+            return True
+
+        # 4. Cover page metadata (Page 1 institutional headers without substantive content)
+        page_num = chunk.page_number or 0
+        if page_num == 1 and len(clean_text) < 750:
+            cover_markers = (
+                "trường đại học",
+                "đồ án tốt nghiệp",
+                "khóa luận tốt nghiệp",
+                "giảng viên hướng dẫn",
+                "cộng hòa xã hội chủ nghĩa",
+            )
+            if sum(1 for m in cover_markers if m in text_lower) >= 2:
+                return True
+
+        # 5. Roman-numeral front-matter pages that mostly list schedule/abbreviations
+        if re.fullmatch(r"[ivxlcdm]+", section_lower) and (
+            "mục lục" in text_lower
+            or "hình " in text_lower
+            or "bảng " in text_lower
+            or len(re.findall(r"\b\d{1,2}/\d{1,2}/\d{4}\b", clean_text)) >= 3
+        ):
+            return True
+
+        return False
+
+    def _score_chunk_askability(self, chunk: DocumentChunk) -> float:
+        """
+        Score a substantive chunk by how rich it is in defense-worthy evidence:
+        design decisions, methods/algorithms, quantitative measurements, workflows, or limitations.
+        Applicable across all academic disciplines.
+        """
+        text = re.sub(r"\s+", " ", (chunk.text or "").strip())
+        text_lower = text.lower()
+        section_lower = (chunk.section_title or "").lower()
+        combined = f"{section_lower} {text_lower}"
+
+        score = 0.0
+
+        # Decisions, methodology & comparisons
+        decision_terms = (
+            "lựa chọn", "so sánh", "ưu điểm", "nhược điểm", "thay vì",
+            "phương pháp", "thuật toán", "mô hình", "kiến trúc", "thiết kế",
+            "phù hợp", "lý do", "đề xuất", "cơ sở lý thuyết",
+        )
+        score += min(3, sum(1 for t in decision_terms if t in combined)) * 1.2
+
+        # Quantitative evidence, metrics, formulas, evaluations
+        evidence_terms = (
+            "kết quả", "kiểm thử", "thực nghiệm", "khảo sát", "đo lường",
+            "thống kê", "hiệu năng", "thông lượng", "độ chính xác", "sai số",
+            "mẫu", "chi phí", "tỷ lệ", "phần trăm", "đánh giá",
+        )
+        score += min(3, sum(1 for t in evidence_terms if t in combined)) * 1.4
+        if re.search(r"\d+(?:[.,]\d+)?\s*(?:%|ms|req/s|giây|người|mẫu|bản ghi|mb|gb)", text_lower):
+            score += 2.0
+        if re.search(r"[a-zA-Z]'?\s*=\s*[^=\s]", text):
+            score += 1.5
+
+        # Mechanisms & core workflows
+        mechanism_terms = (
+            "quy trình", "luồng", "cơ chế", "xử lý", "bóc tách",
+            "xác thực", "chuẩn hóa", "phân tích", "triển khai", "vận hành",
+        )
+        score += min(3, sum(1 for t in mechanism_terms if t in combined)) * 0.9
+
+        # Scope, limitations, risks & conclusions
+        limit_terms = (
+            "hạn chế", "rủi ro", "khó khăn", "chưa ", "tồn tại",
+            "giới hạn", "phạm vi", "hướng phát triển", "kết luận", "mục tiêu",
+        )
+        score += min(3, sum(1 for t in limit_terms if t in combined)) * 1.1
+
+        # Prefer rich prose paragraphs over sparse fragments
+        if 250 <= len(text) <= 1200:
+            score += 1.0
+        elif len(text) >= 180:
+            score += 0.5
+
+        return score
+
     def _select_representative_chunks(
         self,
         chunks: List[DocumentChunk],
         max_chunks: int = 12,
     ) -> List[DocumentChunk]:
-        """Select a diverse cross-section of chunks across the thesis chapters."""
-        if len(chunks) <= max_chunks:
-            return chunks
+        """
+        Select an evenly stratified cross-section of substantive chunks spanning the entire
+        document (from introduction through methods, implementation, results, and conclusion),
+        filtering out TOC, list of figures/tables, cover pages, and caption-only noise.
+        """
+        if not chunks:
+            return []
 
-        # Prioritize key academic sections if available
-        key_keywords = [
-            "tổng quan", "mục tiêu", "giải pháp", "kiến trúc", "thiết kế",
-            "cơ sở dữ liệu", "bảo mật", "quy trình", "nghiệp vụ", "kết quả", "hạn chế"
-        ]
-        priority_chunks: List[DocumentChunk] = []
-        other_chunks: List[DocumentChunk] = []
+        # Ensure chronological document order
+        ordered = sorted(
+            chunks,
+            key=lambda c: (
+                c.page_number if c.page_number is not None else 10**9,
+                c.chunk_index if c.chunk_index is not None else 10**9,
+                c.id,
+            ),
+        )
 
-        for c in chunks:
-            text_lower = (c.text or "").lower()
-            section_lower = (c.section_title or "").lower()
-            if any(k in section_lower or k in text_lower[:100] for k in key_keywords):
-                priority_chunks.append(c)
-            else:
-                other_chunks.append(c)
+        substantive = [c for c in ordered if not self._is_non_substantive_chunk(c)]
+        # Graceful fallback for very tiny/short slide decks
+        if len(substantive) < min(4, len(ordered)):
+            substantive = [
+                c for c in ordered if len(re.sub(r"\s+", " ", (c.text or "").strip())) >= 40
+            ] or ordered
 
-        selected = priority_chunks[:max_chunks]
-        if len(selected) < max_chunks:
-            # Step evenly through other chunks
-            needed = max_chunks - len(selected)
-            step = max(1, len(other_chunks) // needed)
-            for i in range(0, len(other_chunks), step):
-                if len(selected) >= max_chunks:
-                    break
-                selected.append(other_chunks[i])
+        if len(substantive) <= max_chunks:
+            return substantive
+
+        # Stratified sampling across max_chunks contiguous document slices
+        total = len(substantive)
+        selected: List[DocumentChunk] = []
+        used_ids = set()
+        used_pages = set()
+
+        for slot in range(max_chunks):
+            start_idx = (slot * total) // max_chunks
+            end_idx = ((slot + 1) * total) // max_chunks
+            if end_idx <= start_idx:
+                end_idx = min(total, start_idx + 1)
+
+            candidates = [c for c in substantive[start_idx:end_idx] if c.id not in used_ids]
+            if not candidates:
+                continue
+
+            # Pick the most defense-worthy chunk in this slice, preferring unseen pages on close ties
+            best = max(
+                candidates,
+                key=lambda c: (
+                    self._score_chunk_askability(c)
+                    + (0.6 if c.page_number is not None and c.page_number not in used_pages else 0.0),
+                    len(c.text or ""),
+                ),
+            )
+            selected.append(best)
+            used_ids.add(best.id)
+            if best.page_number is not None:
+                used_pages.add(best.page_number)
 
         return selected
 
@@ -177,44 +328,38 @@ class QuestionGeneratorService:
         major_str = project.topic or "đào tạo Đại học"
         system_prompt = (
             f"Bạn là Chuyên gia Khảo thí của Hệ thống Luyện tập Bảo vệ Đồ Án / Khóa Luận Tốt Nghiệp chuyên ngành {major_str}.\n"
-            f"Nhiệm vụ: Đọc thông tin đề tài và các đoạn trích tài liệu để sinh đúng {target_count} câu hỏi bảo vệ bám sát nội dung thực tế của đề tài, "
-            f"xếp THEO ĐÚNG THỨ TỰ độ khó tăng dần: {easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard'.\n\n"
-            "KHUNG 12 KHÍA CẠNH PHÂN BỔ (MỖI CÂU HỎI KHAI THÁC 1 KHÍA CẠNH KHÁC NHAU, KHÔNG TRÙNG Ý):\n"
-            f"- Nhóm 'easy' (Câu 1..{easy_target}):\n"
-            "  + Câu 1: Bối cảnh thực tiễn và tính cấp thiết của đề tài.\n"
-            "  + Câu 2: Mục tiêu cốt lõi và đối tượng thụ hưởng/ứng dụng.\n"
-            "  + Câu 3: Phạm vi nghiên cứu và ranh giới triển khai (nội dung nào làm / chưa làm).\n"
-            f"- Nhóm 'medium' (Câu {easy_target + 1}..{easy_target + medium_target}):\n"
-            "  + Câu 4: Cơ sở lý thuyết & so sánh lý do chọn phương pháp/công cụ chính với phương án thay thế.\n"
-            "  + Câu 5: Thiết kế kiến trúc tổng thể / mô hình nghiên cứu / cấu trúc tổ chức dữ liệu.\n"
-            "  + Câu 6: Luồng xử lý chi tiết của một quy trình nghiệp vụ hoặc bước thực nghiệm trọng tâm.\n"
-            "  + Câu 7: Cơ chế vận hành và vai trò của công cụ/thành phần hỗ trợ cụ thể có trong tài liệu.\n"
-            "  + Câu 8: Cách thức kiểm thử, kiểm chứng số liệu hoặc đo lường đánh giá kết quả đạt được.\n"
-            f"- Nhóm 'hard' (Câu {easy_target + medium_target + 1}..{target_count}):\n"
-            "  + Câu 9: An toàn, bảo mật, độ tin cậy dữ liệu hoặc tuân thủ quy chuẩn chuyên môn.\n"
-            "  + Câu 10: Xử lý ngoại lệ, sai số hoặc sự cố bất thường trong kịch bản thực tế.\n"
-            "  + Câu 11: Hiệu năng, chi phí, khả năng chịu tải/mở rộng hoặc tính khả thi triển khai thực tế.\n"
-            "  + Câu 12: Hạn chế cốt lõi chưa giải quyết triệt để và lộ trình nâng cấp/phát triển tiếp theo.\n\n"
+            f"Nhiệm vụ: Đọc kỹ CÁC ĐOẠN TRÍCH TÀI LIỆU (CHUNKS) trải dài từ đầu đến cuối đề tài để sinh bộ câu hỏi bảo vệ (mục tiêu {target_count} câu) "
+            f"bám sát những gì tác giả THỰC SỰ đã làm, đã lựa chọn, đã mô tả, đã đo đạc hoặc tự thừa nhận hạn chế.\n"
+            f"Xếp thứ tự độ khó tăng dần: khoảng {easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard'.\n\n"
+            "6 KIỂU LẬP LUẬN HỘI ĐỒNG DÙNG CHUNG MỌI NGÀNH (CHỌN NỘI DUNG TỪ CHUNKS THẬT, KHÔNG ÉP HỎI CHỦ ĐỀ TÀI LIỆU KHÔNG CÓ):\n"
+            "- Nhóm 'easy' (làm rõ bài toán & phạm vi): Bối cảnh thực tiễn, mục tiêu cốt lõi, đối tượng thụ hưởng hoặc ranh giới phạm vi được nêu trong tài liệu.\n"
+            "- Nhóm 'medium' (kiểm tra quyết định & cơ chế thật):\n"
+            "  + Căn cứ lựa chọn: Lý do chọn phương pháp, công cụ, thuật toán, mô hình hoặc thiết kế mẫu cụ thể có trong CHUNKS thay vì phương án khác.\n"
+            "  + Cơ chế & quy trình: Cách vận hành, công thức, cấu trúc dữ liệu hoặc luồng xử lý cụ thể đã được mô tả trong CHUNKS.\n"
+            "  + Bằng chứng & đo lường (chỉ hỏi nếu CHUNKS có kết quả/số liệu/khảo sát): Ý nghĩa của kết quả đo và cách thu thập dữ liệu.\n"
+            "- Nhóm 'hard' (phản biện sâu & giới hạn bằng chứng):\n"
+            "  + Giới hạn kết luận: Từ phạm vi mẫu, điều kiện thử nghiệm hoặc số liệu thực tế trong tài liệu, kết luận được đến đâu và cần đo thêm gì?\n"
+            "  + Tình huống giả định & đánh đổi: Đặt giả định tường minh ('Nếu...', 'Giả sử...') gắn trực tiếp với cơ chế thật trong tài liệu, hoặc hỏi về hạn chế/rủi ro đã thừa nhận và hướng cải tiến.\n\n"
             "QUY TẮC BẮT BUỘC:\n"
-            "1. Văn phong học thuật trang trọng, xưng 'bạn' (TUYỆT ĐỐI KHÔNG xưng 'mình' hay 'tôi'), tiếng Việt tự nhiên chuẩn chính tả.\n"
-            "2. ĐA DẠNG CÁCH MỞ ĐẦU CÂU HỎI: KHÔNG lặp cùng 1 khuôn câu (tránh lặp 'Lý do tại sao bạn chọn...', 'Bạn có thể...', 'Phân tích và đánh giá...'). "
-            "Hãy xen kẽ tự nhiên: 'Cơ chế ... vận hành ra sao?', 'Điểm khác biệt cốt lõi giữa ... là gì?', 'Khi xảy ra tình huống ..., giải pháp xử lý thế nào?', 'Làm thế nào bạn kiểm chứng...?', 'Rủi ro lớn nhất ở khâu ... là gì?'.\n"
-            "3. Cụ thể hóa bằng tên công cụ, phương pháp, bảng/module, số liệu CÓ THẬT trong tài liệu trích dẫn. Không nhắc lặp lại nguyên tiêu đề dài của đề tài ở mọi câu.\n"
-            "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT có nghĩa dài 2-5 từ phản ánh đúng trọng tâm câu hỏi "
-            "(ví dụ: 'Bối cảnh & Tính cấp thiết', 'Kiến trúc hệ thống', 'Tổ chức dữ liệu', 'Kiểm thử kết quả', 'Bảo mật & Rủi ro'). "
-            "TUYỆT ĐỐI KHÔNG viết mã kiểu Topic_Competency_01 hay dùng chung 1 nhãn cho nhiều câu.\n"
-            "5. Trường 'expected_answer_outline' (BẮT BUỘC KHÔNG ĐƯỢC BỎ TRỐNG): Với MỌI câu hỏi, phải ghi dàn ý gợi ý gồm 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...\\n- Ý 3...) nêu rõ các luận điểm cốt lõi cần trả lời.\n"
-            "6. Trường 'source_chunk_ids': Mảng số nguyên chunk_id CÓ THẬT trong danh sách CHUNKS bên dưới (mỗi câu ưu tiên trích chunk đúng nội dung của câu đó).\n"
-            f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' gồm ĐỦ {target_count} phần tử, mỗi phần tử có ĐẦY ĐỦ tất cả các trường (kể cả 'expected_answer_outline'). TUYỆT ĐỐI KHÔNG VIẾT CHỮ NÀO KHÁC NGOÀI JSON.\n"
+            "1. TUYỆT ĐỐI KHÔNG BỊA TIỀN ĐỀ: Không mặc định tác giả đã làm kiểm thử, bảo mật, khảo sát hay đạt kết quả mà CHUNKS không hề nhắc tới. "
+            "Nếu muốn hỏi vượt ra ngoài những gì tài liệu đã chứng minh, BẮT BUỘC diễn đạt rõ là tình huống giả định ('Nếu mở rộng...', 'Giả sử...').\n"
+            "2. PHỦ ĐỀU TOÀN TÀI LIỆU: Khai thác đều các đoạn trích từ đầu đến cuối danh sách CHUNKS (cả phần giữa, cài đặt/thuật toán, kết quả và kết luận), tránh dồn nhiều câu vào cùng 1 chunk.\n"
+            "3. KHÔNG LẶP CÂU TRẢ LỜI: Mỗi câu phải kiểm tra một vấn đề hoặc một loại bằng chứng khác nhau — sinh viên KHÔNG thể dùng cùng một câu trả lời cho 2 câu. "
+            "Đa dạng cách mở đầu câu hỏi (không lặp quá 2 lần 'Bạn có thể...', 'Phân tích và đánh giá...'), xưng 'bạn' (tuyệt đối không xưng 'mình' hay 'tôi').\n"
+            "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT ngắn gọn (2-5 từ) phản ánh ĐÚNG chủ đề của câu hỏi và dàn ý. "
+            "Có thể có nhiều câu cùng chủ đề cốt lõi nếu chúng hỏi hai khía cạnh/bằng chứng khác nhau — KHÔNG gán nhãn sai chỉ để trông khác nhau.\n"
+            "5. Trường 'expected_answer_outline' (BẮT BUỘC KHÔNG ĐƯỢC BỎ TRỐNG): Ghi 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...) chỉ rõ luận điểm và dẫn chứng cụ thể cần nêu để trả lời câu đó.\n"
+            "6. Trường 'source_chunk_ids': Mảng số nguyên chunk_id CÓ THẬT trong danh sách CHUNKS thực sự chứa nội dung liên quan trực tiếp đến câu hỏi đó.\n"
+            f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' (mục tiêu {target_count} phần tử), đầy đủ mọi trường kể cả 'expected_answer_outline'. KHÔNG viết thêm chữ nào ngoài JSON.\n"
             "Định dạng JSON:\n"
             "{\n"
             '  "questions": [\n'
             '    {\n'
             '      "order_index": 1,\n'
-            '      "question_text": "Bối cảnh thực tiễn nào khiến bài toán này trở nên cấp thiết và cần giải quyết?",\n'
+            '      "question_text": "Từ phạm vi thực tế nêu trong báo cáo, ranh giới triển khai của đề tài được xác định như thế nào?",\n'
             '      "difficulty": "easy",\n'
-            '      "topic_competency": "Bối cảnh & Tính cấp thiết",\n'
-            '      "expected_answer_outline": "- Trình bày bất cập thực tế hiện nay.\\n- Khẳng định ý nghĩa ứng dụng của đề tài.",\n'
+            '      "topic_competency": "Phạm vi nghiên cứu",\n'
+            '      "expected_answer_outline": "- Nêu rõ các hạng mục trọng tâm đã thực hiện.\\n- Chỉ rõ các nội dung nằm ngoài phạm vi và lý do giới hạn.",\n'
             '      "source_chunk_ids": [101],\n'
             '      "recommended_seconds": 120\n'
             '    }\n'
@@ -239,19 +384,20 @@ class QuestionGeneratorService:
             if profile_data.defense_weaknesses:
                 context_parts.append(f"Điểm yếu tiềm ẩn: {'; '.join(profile_data.defense_weaknesses)}")
 
-        context_parts.append("\n=== CÁC ĐOẠN TRÍCH TÀI LIỆU CĂN CỨ (CHUNKS) ===")
+        context_parts.append("\n=== CÁC ĐOẠN TRÍCH TÀI LIỆU CĂN CỨ (TRẢI ĐỀU TOÀN TÀI LIỆU) ===")
         valid_chunk_ids = set()
         for c in chunks:
             valid_chunk_ids.add(c.id)
-            preview = (c.text or "").replace("\n", " ")[:200]
-            context_parts.append(f"- [Chunk #{c.id} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}...")
+            preview = re.sub(r"\s+", " ", (c.text or "").strip())[:360]
+            context_parts.append(
+                f"- [Chunk #{c.id} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}"
+            )
 
         user_content = (
             f"{chr(10).join(context_parts)}\n\n"
-            f"Hãy sinh đúng {target_count} câu hỏi bảo vệ theo đúng thứ tự: "
-            f"{easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard', "
-            f"đa dạng cách đặt câu hỏi, không trùng ý, đặt 'topic_competency' sát nội dung từng câu, "
-            f"và BẮT BUỘC điền đầy đủ 'expected_answer_outline' (2-3 gạch đầu dòng) cho TẤT CẢ {target_count} câu, dưới dạng JSON hợp lệ."
+            f"Hãy đọc kỹ các CHUNKS từ đầu đến cuối và sinh tối đa {target_count} câu hỏi bảo vệ bám sát chi tiết có thật "
+            f"(khoảng {easy_target} 'easy' -> {medium_target} 'medium' -> {hard_target} 'hard'). "
+            f"Không bịa tiền đề ngoài tài liệu, mỗi câu trích đúng chunk_id tương ứng, dàn ý 'expected_answer_outline' (2-3 gạch đầu dòng) không được rỗng và không trùng lặp ý giữa các câu, dưới dạng JSON hợp lệ."
         )
 
         payload = {
