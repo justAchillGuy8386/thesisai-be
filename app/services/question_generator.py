@@ -1,7 +1,8 @@
 import json
 import logging
+import math
 import re
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple, Set
 import httpx
 from sqlalchemy.orm import Session
 
@@ -19,6 +20,7 @@ from app.repositories.project_repo import project_repo
 from app.repositories.chunk_repo import chunk_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.services.knowledge_profile_service import knowledge_profile_service
+from app.services.embedding_service import embedding_service
 
 logger = logging.getLogger(__name__)
 
@@ -75,40 +77,97 @@ class QuestionGeneratorService:
             except Exception as e:
                 logger.warning(f"Error parsing profile JSON for project {project_id}: {e}")
 
-        # 3. Select representative chunks for context & citation grounding
-        sample_chunks = self._select_representative_chunks(active_chunks, max_chunks=12)
+        # 3. Select representative chunks spanning the whole document and compute realistic target
+        substantive_chunks = self._get_substantive_chunks(active_chunks)
+        effective_target = min(target_count, max(4, len(substantive_chunks)))
+        sample_chunks = self._select_representative_chunks(
+            active_chunks,
+            max_chunks=min(14, max(effective_target, 12)),
+        )
 
-        # 4. Attempt LLM generation with fallback
-        questions: List[GeneratedQuestionItem] = []
+        # 4. Round 1: Generate questions grounded in representative chunks
+        raw_questions: List[GeneratedQuestionItem] = []
         try:
-            questions = self._call_ollama_generate_questions(
+            raw_questions = self._call_ollama_generate_questions(
                 project=project,
                 profile_data=profile_data,
                 chunks=sample_chunks,
-                target_count=target_count,
+                target_count=effective_target,
             )
         except Exception as e:
-            logger.warning(f"Ollama question generation encountered error: {e}. Falling back to heuristic generator.")
+            logger.warning(f"Ollama question generation encountered error: {e}.")
 
-        # 5. Deduplicate, balance difficulty quotas, and enforce strict Easy -> Medium -> Hard ordering
-        heuristic_pool = self._build_heuristic_questions(
+        # 5. Verify premises & re-ground citations via Retriever, then deduplicate by answer equivalence
+        verified_scored = self._verify_and_reground_questions(
+            db=db,
             project=project,
-            profile_data=profile_data,
-            chunks=sample_chunks,
-            target_count=target_count,
+            questions=raw_questions,
+            active_chunks=active_chunks,
         )
+        deduped_scored = self._deduplicate_by_answer_equivalence(verified_scored)
 
-        if not questions or len(questions) < 6:
-            logger.info(f"Using robust heuristic question generator for project #{project_id}.")
-            questions = heuristic_pool
+        # 6. Targeted top-up (max 1 extra LLM call) from uncovered thesis sections only if substantially short (< 70% of target)
+        topup_threshold = max(6, round(effective_target * 0.70))
+        if (
+            0 < len(deduped_scored) < topup_threshold
+            and len(substantive_chunks) >= effective_target
+        ):
+            covered_chunk_ids = {
+                cid for q, _ in deduped_scored for cid in q.source_chunk_ids
+            }
+            covered_pages = {
+                c.page_number
+                for c in active_chunks
+                if c.id in covered_chunk_ids and c.page_number is not None
+            }
+            needed = effective_target - len(deduped_scored)
+            uncovered_chunks = self._select_uncovered_chunks(
+                substantive_chunks=substantive_chunks,
+                covered_chunk_ids=covered_chunk_ids,
+                covered_pages=covered_pages,
+                max_chunks=min(8, needed + 3),
+            )
+            if len(uncovered_chunks) >= 2:
+                try:
+                    extra_raw = self._call_ollama_generate_questions(
+                        project=project,
+                        profile_data=profile_data,
+                        chunks=uncovered_chunks,
+                        target_count=needed,
+                        existing_questions=[q for q, _ in deduped_scored],
+                    )
+                    if extra_raw:
+                        extra_verified = self._verify_and_reground_questions(
+                            db=db,
+                            project=project,
+                            questions=extra_raw,
+                            active_chunks=active_chunks,
+                        )
+                        deduped_scored = self._deduplicate_by_answer_equivalence(
+                            deduped_scored + extra_verified
+                        )
+                except Exception as topup_err:
+                    logger.warning(f"Uncovered-section top-up skipped due to error: {topup_err}")
+
+        # 7. Keep ALL verified LLM questions (even if < 6 on a short deck); use heuristic ONLY if 0 valid
+        if not deduped_scored:
+            logger.info(
+                f"No verified LLM questions available for project #{project_id}; falling back to heuristic generator."
+            )
+            questions = self._build_heuristic_questions(
+                project=project,
+                profile_data=profile_data,
+                chunks=sample_chunks,
+                target_count=effective_target,
+            )
         else:
-            questions = self._postprocess_questions(
-                questions=questions,
-                heuristic_pool=heuristic_pool,
-                target_count=target_count,
+            questions = self._finalize_verified_questions(
+                scored_questions=deduped_scored,
+                active_chunks=active_chunks,
+                target_count=effective_target,
             )
 
-        # 6. Re-index orders contiguously and compile statistics
+        # 8. Re-index orders contiguously and compile statistics
         for idx, q in enumerate(questions, start=1):
             q.order_index = idx
 
@@ -248,20 +307,11 @@ class QuestionGeneratorService:
 
         return score
 
-    def _select_representative_chunks(
-        self,
-        chunks: List[DocumentChunk],
-        max_chunks: int = 12,
-    ) -> List[DocumentChunk]:
-        """
-        Select an evenly stratified cross-section of substantive chunks spanning the entire
-        document (from introduction through methods, implementation, results, and conclusion),
-        filtering out TOC, list of figures/tables, cover pages, and caption-only noise.
-        """
+    def _get_substantive_chunks(self, chunks: List[DocumentChunk]) -> List[DocumentChunk]:
+        """Return chronologically ordered substantive chunks, with safe fallback for tiny slide decks."""
         if not chunks:
             return []
 
-        # Ensure chronological document order
         ordered = sorted(
             chunks,
             key=lambda c: (
@@ -272,11 +322,43 @@ class QuestionGeneratorService:
         )
 
         substantive = [c for c in ordered if not self._is_non_substantive_chunk(c)]
-        # Graceful fallback for very tiny/short slide decks
         if len(substantive) < min(4, len(ordered)):
             substantive = [
                 c for c in ordered if len(re.sub(r"\s+", " ", (c.text or "").strip())) >= 40
             ] or ordered
+        return substantive
+
+    def _select_uncovered_chunks(
+        self,
+        substantive_chunks: List[DocumentChunk],
+        covered_chunk_ids: Set[int],
+        covered_pages: Set[int],
+        max_chunks: int = 6,
+    ) -> List[DocumentChunk]:
+        """Select substantive chunks from parts of the thesis that have not been asked about yet."""
+        uncovered = [c for c in substantive_chunks if c.id not in covered_chunk_ids]
+        if not uncovered:
+            return []
+
+        unseen_page_chunks = [
+            c for c in uncovered if c.page_number is None or c.page_number not in covered_pages
+        ]
+        pool = unseen_page_chunks if len(unseen_page_chunks) >= 2 else uncovered
+        return self._select_representative_chunks(pool, max_chunks=max_chunks)
+
+    def _select_representative_chunks(
+        self,
+        chunks: List[DocumentChunk],
+        max_chunks: int = 12,
+    ) -> List[DocumentChunk]:
+        """
+        Select an evenly stratified cross-section of substantive chunks spanning the entire
+        document (from introduction through methods, implementation, results, and conclusion),
+        filtering out TOC, list of figures/tables, cover pages, and caption-only noise.
+        """
+        substantive = self._get_substantive_chunks(chunks)
+        if not substantive:
+            return []
 
         if len(substantive) <= max_chunks:
             return substantive
@@ -319,10 +401,11 @@ class QuestionGeneratorService:
         profile_data: Optional[KnowledgeProfileData],
         chunks: List[DocumentChunk],
         target_count: int = 12,
+        existing_questions: Optional[List[GeneratedQuestionItem]] = None,
     ) -> List[GeneratedQuestionItem]:
-        """Query local Ollama LLM to produce structured, diverse, difficulty-ordered question JSON."""
-        easy_target = max(3, round(target_count * 0.25))
-        hard_target = max(3, round(target_count * 0.33))
+        """Query local Ollama LLM to produce structured, evidence-grounded question JSON."""
+        easy_target = max(1, round(target_count * 0.25))
+        hard_target = max(1, round(target_count * 0.33))
         medium_target = max(1, target_count - easy_target - hard_target)
 
         major_str = project.topic or "đào tạo Đại học"
@@ -346,8 +429,8 @@ class QuestionGeneratorService:
             "2. PHỦ ĐỀU TOÀN TÀI LIỆU: Khai thác đều các đoạn trích từ đầu đến cuối danh sách CHUNKS (cả phần giữa, cài đặt/thuật toán, kết quả và kết luận), tránh dồn nhiều câu vào cùng 1 chunk.\n"
             "3. KHÔNG LẶP CÂU TRẢ LỜI: Mỗi câu phải kiểm tra một vấn đề hoặc một loại bằng chứng khác nhau — sinh viên KHÔNG thể dùng cùng một câu trả lời cho 2 câu. "
             "Đa dạng cách mở đầu câu hỏi (không lặp quá 2 lần 'Bạn có thể...', 'Phân tích và đánh giá...'), xưng 'bạn' (tuyệt đối không xưng 'mình' hay 'tôi').\n"
-            "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT ngắn gọn (2-5 từ) phản ánh ĐÚNG chủ đề của câu hỏi và dàn ý. "
-            "Có thể có nhiều câu cùng chủ đề cốt lõi nếu chúng hỏi hai khía cạnh/bằng chứng khác nhau — KHÔNG gán nhãn sai chỉ để trông khác nhau.\n"
+            "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT ngắn gọn (2-5 từ) phản ánh ĐÚNG chủ đề của câu hỏi và dàn ý (TUYỆT ĐỐI không sao chép y nguyên 1 nhãn mẫu cho các câu khác chủ đề). "
+            "Có thể có nhiều câu cùng chủ đề cốt lõi nếu chúng thực sự cùng chủ đề nhưng hỏi hai khía cạnh/bằng chứng khác nhau.\n"
             "5. Trường 'expected_answer_outline' (BẮT BUỘC KHÔNG ĐƯỢC BỎ TRỐNG): Ghi 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...) chỉ rõ luận điểm và dẫn chứng cụ thể cần nêu để trả lời câu đó.\n"
             "6. Trường 'source_chunk_ids': Mảng số nguyên chunk_id CÓ THẬT trong danh sách CHUNKS thực sự chứa nội dung liên quan trực tiếp đến câu hỏi đó.\n"
             f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' (mục tiêu {target_count} phần tử), đầy đủ mọi trường kể cả 'expected_answer_outline'. KHÔNG viết thêm chữ nào ngoài JSON.\n"
@@ -374,17 +457,18 @@ class QuestionGeneratorService:
             f"Chuyên ngành / Lĩnh vực: {project.topic or 'Chưa phân loại'}",
         ]
 
-        if profile_data:
-            context_parts.append("\n=== HỒ SƠ TRI THỨC ĐỒ ÁN (ĐÃ TỔNG HỢP) ===")
+        if profile_data and not existing_questions:
+            context_parts.append("\n=== HỒ SƠ TRI THỨC ĐỒ ÁN (TÓM TẮT THAM KHẢO) ===")
             context_parts.append(f"Tóm tắt: {profile_data.summary}")
             if profile_data.objectives:
-                context_parts.append(f"Mục tiêu: {'; '.join(profile_data.objectives)}")
-            if profile_data.methodology_and_tech:
-                context_parts.append(f"Phương pháp & Công cụ: {'; '.join(profile_data.methodology_and_tech)}")
-            if profile_data.defense_weaknesses:
-                context_parts.append(f"Điểm yếu tiềm ẩn: {'; '.join(profile_data.defense_weaknesses)}")
+                context_parts.append(f"Mục tiêu: {'; '.join(profile_data.objectives[:3])}")
 
-        context_parts.append("\n=== CÁC ĐOẠN TRÍCH TÀI LIỆU CĂN CỨ (TRẢI ĐỀU TOÀN TÀI LIỆU) ===")
+        if existing_questions:
+            context_parts.append("\n=== CÁC CÂU HỎI ĐÃ CÓ (TUYỆT ĐỐI KHÔNG HỎI TRÙNG Ý HOẶC TRÙNG DÀN Ý) ===")
+            for idx, eq in enumerate(existing_questions, start=1):
+                context_parts.append(f"- Đã hỏi #{idx}: {eq.question_text}")
+
+        context_parts.append("\n=== CÁC ĐOẠN TRÍCH TÀI LIỆU CĂN CỨ (CHỈ ĐẶT CÂU HỎI TỪ ĐÂY) ===")
         valid_chunk_ids = set()
         for c in chunks:
             valid_chunk_ids.add(c.id)
@@ -393,12 +477,19 @@ class QuestionGeneratorService:
                 f"- [Chunk #{c.id} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}"
             )
 
-        user_content = (
-            f"{chr(10).join(context_parts)}\n\n"
-            f"Hãy đọc kỹ các CHUNKS từ đầu đến cuối và sinh tối đa {target_count} câu hỏi bảo vệ bám sát chi tiết có thật "
-            f"(khoảng {easy_target} 'easy' -> {medium_target} 'medium' -> {hard_target} 'hard'). "
-            f"Không bịa tiền đề ngoài tài liệu, mỗi câu trích đúng chunk_id tương ứng, dàn ý 'expected_answer_outline' (2-3 gạch đầu dòng) không được rỗng và không trùng lặp ý giữa các câu, dưới dạng JSON hợp lệ."
-        )
+        if existing_questions:
+            user_content = (
+                f"{chr(10).join(context_parts)}\n\n"
+                f"Hãy sinh thêm tối đa {target_count} câu hỏi MỚI hoàn toàn từ các CHUNKS chưa khai thác ở trên, "
+                f"KHÔNG lặp lại ý hoặc dàn ý của các câu đã hỏi. Mỗi câu trích đúng chunk_id tương ứng và điền đủ 'expected_answer_outline' (2-3 gạch đầu dòng), dưới dạng JSON hợp lệ."
+            )
+        else:
+            user_content = (
+                f"{chr(10).join(context_parts)}\n\n"
+                f"Hãy đọc kỹ các CHUNKS từ đầu đến cuối và sinh tối đa {target_count} câu hỏi bảo vệ bám sát chi tiết có thật "
+                f"(khoảng {easy_target} 'easy' -> {medium_target} 'medium' -> {hard_target} 'hard'). "
+                f"Không bịa tiền đề ngoài tài liệu, mỗi câu trích đúng chunk_id tương ứng, dàn ý 'expected_answer_outline' (2-3 gạch đầu dòng) không được rỗng và không trùng lặp ý giữa các câu, dưới dạng JSON hợp lệ."
+            )
 
         payload = {
             "model": self.model,
@@ -410,7 +501,7 @@ class QuestionGeneratorService:
             "options": {
                 "temperature": 0.65,
                 "repeat_penalty": 1.1,
-                "num_predict": 2800,
+                "num_predict": 1600 if existing_questions else 2800,
             },
         }
 
@@ -440,8 +531,10 @@ class QuestionGeneratorService:
                 else:
                     difficulty = QuestionDifficulty.MEDIUM
 
-                # Sanitize source_chunk_ids against actual provided chunk IDs
+                # Keep ONLY valid chunk IDs actually cited by LLM — NEVER assign fake sequential fallback chunks
                 c_ids = item.get("source_chunk_ids", [])
+                if not isinstance(c_ids, list):
+                    c_ids = [c_ids] if c_ids is not None else []
                 clean_chunk_ids = [
                     int(cid)
                     for cid in c_ids
@@ -449,10 +542,6 @@ class QuestionGeneratorService:
                     and str(cid).isdigit()
                     and (not valid_chunk_ids or int(cid) in valid_chunk_ids)
                 ]
-                if not clean_chunk_ids and chunks:
-                    # Fallback proportionally across sample chunks by order
-                    fallback_idx = len(validated_items) % len(chunks)
-                    clean_chunk_ids = [chunks[fallback_idx].id]
 
                 q_text = str(item.get("question_text") or "").strip()
                 # Ensure clean academic phrasing: remove accidental informal self-reference
@@ -663,6 +752,8 @@ class QuestionGeneratorService:
     def _question_content_tokens(self, text: str) -> set:
         """Extract normalized meaningful words from a question for near-duplicate detection."""
         core_text = (text or "").lower()
+        # Strip long quoted thesis titles so repeating the project title doesn't distort similarity
+        core_text = re.sub(r"['\"‘“][^'\"’”]{15,}['\"’”]", " ", core_text)
         # Strip parenthetical example lists "(ví dụ: ...)" while keeping technical acronyms like "(ORM)", "(API)"
         core_text = re.sub(r"\(\s*(?:ví dụ|vd|chẳng hạn|bao gồm)[^)]*\)", " ", core_text)
         # Strip common boilerplate question-opener phrases without corrupting nouns like "mô hình" / "quy trình"
@@ -715,6 +806,544 @@ class QuestionGeneratorService:
             if 2 <= min_len <= 3 and intersection == min_len:
                 return True
         return False
+
+    @staticmethod
+    def _cosine_similarity(vec_a: Any, vec_b: Any) -> float:
+        """Compute cosine similarity between two numeric vectors safely."""
+        if vec_a is None or vec_b is None:
+            return 0.0
+        try:
+            a = list(vec_a)
+            b = list(vec_b)
+        except TypeError:
+            return 0.0
+        if not a or len(a) != len(b):
+            return 0.0
+        dot = sum(float(x) * float(y) for x, y in zip(a, b))
+        norm_a = math.sqrt(sum(float(x) * float(x) for x in a))
+        norm_b = math.sqrt(sum(float(y) * float(y) for y in b))
+        if norm_a == 0.0 or norm_b == 0.0:
+            return 0.0
+        return dot / (norm_a * norm_b)
+
+    @staticmethod
+    def _normalize_number_str(num_str: str) -> str:
+        """Normalize Vietnamese/English thousand-separated integers like '1.000' or '1,000' -> '1000'."""
+        cleaned = num_str.strip()
+        if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", cleaned):
+            return re.sub(r"[.,]", "", cleaned)
+        return cleaned.replace(",", ".")
+
+    def _has_unsupported_premise(
+        self,
+        question_text: str,
+        corpus_lower: str,
+        corpus_numbers: Set[str],
+    ) -> Tuple[bool, str]:
+        """
+        Check whether a question asserts a concrete proper technology/acronym or measured number
+        that does not exist anywhere in the thesis corpus.
+        Explicitly hypothetical questions ('Nếu...', 'Giả sử...') and contrast/gap mentions
+        ('thay vì X', 'chưa triển khai X') are allowed as valid academic critique.
+        """
+        q_text = (question_text or "").strip()
+        q_lower = q_text.lower()
+
+        is_hypothetical = bool(
+            re.search(
+                r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|nếu tăng|nếu mở rộng|giả thiết)\b",
+                q_lower,
+            )
+        )
+
+        # Strip contrast/negative clauses ("thay vì ...", "chưa triển khai ...", "không sử dụng ...")
+        # so comparing against or asking about an unimplemented alternative isn't falsely flagged.
+        asserted_text = re.sub(
+            r"(?:thay vì|so với|chưa\s+(?:triển khai|áp dụng|hỗ trợ|kiểm thử|sử dụng|tích hợp)|không\s+(?:sử dụng|dùng|áp dụng))[^,?.:;]*",
+            " ",
+            q_text,
+            flags=re.IGNORECASE,
+        )
+
+        # 1. Check explicit quantitative claims with units (unless hypothetical)
+        if not is_hypothetical:
+            unit_matches = re.findall(
+                r"\b(\d+(?:[.,]\d+)?)\s*(?:%|ms|req/s|người dùng|users?|mẫu|chi nhánh|bản ghi|khách hàng|bệnh nhân|gb|mb|triệu|nghìn)\b",
+                asserted_text.lower(),
+            )
+            for raw_num in unit_matches:
+                norm_num = self._normalize_number_str(raw_num)
+                if len(norm_num) >= 2 and norm_num not in corpus_numbers and raw_num not in corpus_lower:
+                    return True, f"unsupported_metric:{raw_num}"
+
+        # 2. Check concrete non-Vietnamese proper technical acronyms / CamelCase / named tech tools
+        # (only on asserted text, not hypothetical/contrast clauses)
+        if not is_hypothetical:
+            allowed_generic = {
+                "ai", "it", "ui", "ux", "db", "qa", "kpi", "web", "app", "url", "http", "https",
+                "pdf", "docx", "pptx", "json", "html", "css", "ram", "cpu", "gpu", "os",
+                "csdl", "cntt", "nckh", "sv", "gv", "vn", "tp", "uc", "erd",
+            }
+            entity_candidates: Set[str] = set()
+            # Acronyms & hyphenated model/method names (e.g. CEFR, SM-2, RESTful, FastAPI, PostgreSQL)
+            for m in re.findall(
+                r"\b(?:[A-Z]{2,}[0-9-]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z]{2,}-\d+)\b",
+                asserted_text,
+            ):
+                entity_candidates.add(m.lower())
+
+            # Non-sentence-initial ASCII capitalized proper nouns (e.g. Blockchain, Ethereum, MongoDB, Kubernetes)
+            for match in re.finditer(r"(?<![.?!:\n]\s)(?<!^)\b([A-Z][a-z]{3,})\b", asserted_text):
+                word = match.group(1)
+                if word.isascii():
+                    entity_candidates.add(word.lower())
+
+            for ent in entity_candidates:
+                if ent in allowed_generic:
+                    continue
+                if ent not in corpus_lower:
+                    return True, f"unsupported_entity:{ent}"
+
+        return False, ""
+
+    def _verify_and_reground_questions(
+        self,
+        db: Optional[Session],
+        project: ThesisProject,
+        questions: List[GeneratedQuestionItem],
+        active_chunks: List[DocumentChunk],
+        min_evidence_sim: float = 0.53,
+    ) -> List[Tuple[GeneratedQuestionItem, float]]:
+        """
+        Verify each question's premise against the thesis corpus and re-ground its source_chunk_ids
+        using scoped vector retrieval (bge-m3 + pgvector) whenever LLM citations are missing,
+        invalid, or mismatched. Drops questions whose premise has no real evidence in the thesis.
+        """
+        if not questions or not active_chunks:
+            return []
+
+        chunks_by_id = {c.id: c for c in active_chunks}
+        substantive_ids = {c.id for c in self._get_substantive_chunks(active_chunks)}
+
+        # Build thesis-only corpus vocabulary & numbers (source of truth = document chunks + title)
+        corpus_parts = [project.title or "", project.topic or ""]
+        for c in active_chunks:
+            if c.section_title:
+                corpus_parts.append(c.section_title)
+            if c.text:
+                corpus_parts.append(c.text)
+        corpus_lower = " ".join(corpus_parts).lower()
+        corpus_numbers = {
+            self._normalize_number_str(n)
+            for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", corpus_lower)
+        }
+
+        has_vector_index = (
+            db is not None
+            and any(getattr(c, "embedding", None) is not None for c in active_chunks)
+        )
+
+        query_embeddings: List[List[float]] = []
+        if has_vector_index:
+            try:
+                query_texts = [
+                    f"{q.question_text}\n{q.expected_answer_outline}" for q in questions
+                ]
+                query_embeddings = embedding_service.embed_batch(query_texts)
+            except Exception as emb_err:
+                logger.warning(f"Batch embedding failed during question grounding: {emb_err}")
+                has_vector_index = False
+
+        verified: List[Tuple[GeneratedQuestionItem, float]] = []
+
+        for idx, q in enumerate(questions):
+            # 1. Premise sanity check (rejects fabricated metrics or unmentioned technologies)
+            unsupported, reason = self._has_unsupported_premise(
+                q.question_text, corpus_lower, corpus_numbers
+            )
+            if unsupported:
+                logger.info(
+                    f"Dropped unsupported question ({reason}): {q.question_text[:90]}"
+                )
+                continue
+
+            q_tokens = self._question_content_tokens(q.question_text)
+
+            if has_vector_index and idx < len(query_embeddings):
+                q_emb = query_embeddings[idx]
+                retrieved = chunk_repo.search_similar_chunks(
+                    db=db,
+                    project_id=project.id,
+                    query_embedding=q_emb,
+                    top_k=6,
+                )
+                # Prefer substantive chunks over TOC/cover noise
+                sub_retrieved = [(c, s) for c, s in retrieved if c.id in substantive_ids]
+                ranked_hits = sub_retrieved if sub_retrieved else retrieved
+                if not ranked_hits:
+                    continue
+
+                # Prefer specific body sections over generic summary/conclusion when scores are nearly tied
+                q_is_summary = any(
+                    k in q.question_text.lower()
+                    for k in ("kết luận", "hạn chế", "tổng quan", "mục tiêu", "chưa triển khai", "hướng phát triển")
+                )
+                if not q_is_summary and len(ranked_hits) > 1:
+                    top_c, top_s = ranked_hits[0]
+                    top_sec = (top_c.section_title or "").strip().lower()
+                    if any(g in top_sec for g in ("kết luận", "phần mở đầu", "mở đầu")):
+                        for alt_c, alt_s in ranked_hits[1:]:
+                            alt_sec = (alt_c.section_title or "").strip().lower()
+                            if (
+                                not any(g in alt_sec for g in ("kết luận", "phần mở đầu", "mở đầu"))
+                                and alt_s >= (top_s - 0.05)
+                            ):
+                                ranked_hits = [(alt_c, alt_s)] + [h for h in ranked_hits if h[0].id != alt_c.id]
+                                break
+
+                best_chunk, best_sim = ranked_hits[0]
+
+                # Evaluate LLM's own cited chunks against real embeddings
+                valid_cited: List[Tuple[DocumentChunk, float]] = []
+                for cid in q.source_chunk_ids:
+                    c_obj = chunks_by_id.get(cid)
+                    if c_obj is None or cid not in substantive_ids:
+                        continue
+                    c_emb = getattr(c_obj, "embedding", None)
+                    if c_emb is not None:
+                        c_sim = self._cosine_similarity(q_emb, c_emb)
+                        valid_cited.append((c_obj, c_sim))
+
+                valid_cited.sort(key=lambda pair: pair[1], reverse=True)
+                best_cited_sim = valid_cited[0][1] if valid_cited else 0.0
+
+                # Re-ground if LLM omitted citation, cited noise, or swapped to a clearly weaker chunk (> 0.09 gap)
+                if valid_cited and best_cited_sim >= min_evidence_sim and best_cited_sim >= (best_sim - 0.09):
+                    final_chunks = [c for c, s in valid_cited if s >= (best_cited_sim - 0.04)][:2]
+                    evidence_sim = best_cited_sim
+                else:
+                    final_chunks = [best_chunk]
+                    if len(ranked_hits) > 1 and ranked_hits[1][1] >= (best_sim - 0.03):
+                        final_chunks.append(ranked_hits[1][0])
+                    evidence_sim = best_sim
+
+                # Hard evidence floor: drop unsupported hallucinations
+                if evidence_sim < min_evidence_sim:
+                    logger.info(
+                        f"Dropped low-evidence question (sim={evidence_sim:.3f}): {q.question_text[:90]}"
+                    )
+                    continue
+
+                # Borderline band (0.53..0.60): require at least 1 shared content token with matched chunk
+                if evidence_sim < 0.60 and q_tokens:
+                    matched_text_tokens = self._question_content_tokens(
+                        " ".join(f"{c.section_title or ''} {c.text or ''}" for c in final_chunks)
+                    )
+                    if not (q_tokens & matched_text_tokens):
+                        logger.info(
+                            f"Dropped borderline question with zero lexical overlap (sim={evidence_sim:.3f}): {q.question_text[:90]}"
+                        )
+                        continue
+
+                q.source_chunk_ids = [c.id for c in final_chunks]
+                verified.append((q, evidence_sim))
+            else:
+                # Offline / unit-test lexical re-grounding against active chunks
+                cand_pool = [c for c in active_chunks if c.id in substantive_ids] or active_chunks
+                comb_tokens = self._question_content_tokens(
+                    f"{q.question_text} {q.expected_answer_outline}"
+                )
+                scored_lex: List[Tuple[DocumentChunk, float]] = []
+                for c in cand_pool:
+                    c_tokens = self._question_content_tokens(
+                        f"{c.section_title or ''} {c.text or ''}"
+                    )
+                    if not comb_tokens or not c_tokens:
+                        ov = 0.0
+                    else:
+                        ov = len(comb_tokens & c_tokens) / max(1, min(len(comb_tokens), len(c_tokens)))
+                    scored_lex.append((c, ov))
+
+                scored_lex.sort(key=lambda pair: pair[1], reverse=True)
+                if not scored_lex or scored_lex[0][1] <= 0.0:
+                    logger.info(
+                        f"Dropped lexically ungrounded question: {q.question_text[:90]}"
+                    )
+                    continue
+
+                best_chunk, best_ov = scored_lex[0]
+                cited_scores = [
+                    (c, ov) for c, ov in scored_lex if c.id in set(q.source_chunk_ids)
+                ]
+                if cited_scores and cited_scores[0][1] >= max(0.15, best_ov - 0.10):
+                    q.source_chunk_ids = [cited_scores[0][0].id]
+                    verified.append((q, 0.60 + cited_scores[0][1] * 0.3))
+                else:
+                    q.source_chunk_ids = [best_chunk.id]
+                    verified.append((q, 0.60 + best_ov * 0.3))
+
+        return verified
+
+    def _token_overlap_metrics(self, tokens_a: Set[str], tokens_b: Set[str]) -> Tuple[float, float]:
+        """Return (jaccard, overlap_coefficient) between two token sets."""
+        if not tokens_a or not tokens_b:
+            return 0.0, 0.0
+        inter = len(tokens_a & tokens_b)
+        union = len(tokens_a | tokens_b)
+        min_len = min(len(tokens_a), len(tokens_b))
+        jaccard = (inter / union) if union > 0 else 0.0
+        overlap = (inter / min_len) if min_len > 0 else 0.0
+        return jaccard, overlap
+
+    def _deduplicate_by_answer_equivalence(
+        self,
+        scored_questions: List[Tuple[GeneratedQuestionItem, float]],
+    ) -> List[Tuple[GeneratedQuestionItem, float]]:
+        """
+        Deduplicate questions by asking: 'Can the student reuse the same answer for both?'
+        Uses both question_text and expected_answer_outline (bge-m3 semantic similarity + lexical),
+        keeping the better-grounded / more concrete question when a duplicate is detected, while
+        preserving two questions about the same component if their expected evidence differs.
+        """
+        if len(scored_questions) <= 1:
+            return list(scored_questions)
+
+        # Rank higher-quality / better-grounded questions first so duplicates drop the weaker one
+        ranked = sorted(
+            scored_questions,
+            key=lambda pair: (
+                pair[1] + min(0.05, len(pair[0].expected_answer_outline or "") / 4000.0),
+                len(pair[0].question_text or ""),
+            ),
+            reverse=True,
+        )
+
+        n = len(ranked)
+        q_embs: List[List[float]] = []
+        o_embs: List[List[float]] = []
+        use_embeddings = False
+        try:
+            norm_qs = [
+                re.sub(r"['\"‘“][^'\"’”]{15,}['\"’”]", " ", q.question_text or "").strip()
+                for q, _ in ranked
+            ]
+            all_texts = norm_qs + [
+                q.expected_answer_outline or q.question_text for q, _ in ranked
+            ]
+            all_embs = embedding_service.embed_batch(all_texts)
+            if len(all_embs) == 2 * n:
+                q_embs = all_embs[:n]
+                o_embs = all_embs[n:]
+                use_embeddings = True
+        except Exception as emb_err:
+            logger.debug(f"Outline dedup falling back to lexical overlap: {emb_err}")
+
+        kept: List[Tuple[GeneratedQuestionItem, float]] = []
+        kept_meta: List[Tuple[Set[str], Set[str], Set[int], Optional[List[float]], Optional[List[float]]]] = []
+
+        for idx, (cand_q, cand_score) in enumerate(ranked):
+            cand_q_toks = self._question_content_tokens(cand_q.question_text)
+            cand_o_toks = self._question_content_tokens(cand_q.expected_answer_outline)
+            cand_src = set(cand_q.source_chunk_ids)
+            cand_q_emb = q_embs[idx] if use_embeddings else None
+            cand_o_emb = o_embs[idx] if use_embeddings else None
+
+            is_dup = False
+            for k_q_toks, k_o_toks, k_src, k_q_emb, k_o_emb in kept_meta:
+                same_source = bool(cand_src & k_src)
+                q_lex_j, q_lex_ov = self._token_overlap_metrics(cand_q_toks, k_q_toks)
+                o_lex_j, o_lex_ov = self._token_overlap_metrics(cand_o_toks, k_o_toks)
+                q_lex_dup = (
+                    q_lex_j >= 0.55
+                    or (min(len(cand_q_toks), len(k_q_toks)) >= 4 and q_lex_ov >= 0.78)
+                    or (2 <= min(len(cand_q_toks), len(k_q_toks)) <= 3 and q_lex_ov == 1.0)
+                )
+
+                if use_embeddings and cand_q_emb is not None and k_q_emb is not None:
+                    q_sim = self._cosine_similarity(cand_q_emb, k_q_emb)
+                    o_sim = self._cosine_similarity(cand_o_emb, k_o_emb)
+
+                    # 1. Virtually identical question text (even if one outline is concrete and the other instructional)
+                    if q_sim >= 0.88 or (q_lex_dup and q_sim >= 0.80):
+                        is_dup = True
+                        break
+                    # 2. Very similar question AND similar answer outline (or same source chunk with overlapping outline)
+                    if q_sim >= 0.80 and o_sim >= 0.74:
+                        is_dup = True
+                        break
+                    if same_source and o_sim >= 0.73 and (q_sim >= 0.70 or o_lex_ov >= 0.45):
+                        is_dup = True
+                        break
+                    # 3. Different wording, but student would give essentially the same answer
+                    if o_sim >= 0.85 and (q_sim >= 0.72 or same_source):
+                        is_dup = True
+                        break
+                    # 4. Lexical near-duplicate whose outline also overlaps (preserves same-entity, different-evidence pairs)
+                    if q_lex_dup and (o_sim >= 0.72 or o_lex_ov >= 0.50):
+                        is_dup = True
+                        break
+                else:
+                    # Offline lexical answer-equivalence fallback
+                    if q_lex_dup and (o_lex_ov >= 0.45 or not cand_o_toks or not k_o_toks):
+                        is_dup = True
+                        break
+                    if o_lex_j >= 0.55 and (same_source or o_lex_ov >= 0.75 or q_lex_j >= 0.35):
+                        is_dup = True
+                        break
+
+            if not is_dup:
+                kept.append((cand_q, cand_score))
+                kept_meta.append((cand_q_toks, cand_o_toks, cand_src, cand_q_emb, cand_o_emb))
+
+        return kept
+
+    def _diversify_question_openers(self, questions: List[GeneratedQuestionItem]) -> None:
+        """
+        Fix repetitive 'Bạn có thể ... không?' phrasing in place (> 2 occurrences)
+        without discarding good topics.
+        """
+        opener_pattern = re.compile(r"^\s*Bạn có thể\s+", re.IGNORECASE)
+        replacements = [
+            "Hãy ",
+            "Đề nghị bạn ",
+            "Cụ thể, bạn hãy ",
+        ]
+        seen_ban_co_the = 0
+        rep_idx = 0
+
+        for q in questions:
+            if opener_pattern.match(q.question_text):
+                seen_ban_co_the += 1
+                if seen_ban_co_the > 2:
+                    rewritten = opener_pattern.sub(replacements[rep_idx % len(replacements)], q.question_text, count=1)
+                    rewritten = re.sub(r"\s+(?:được\s+)?không\s*\?$", "?", rewritten.strip(), flags=re.IGNORECASE)
+                    q.question_text = rewritten
+                    rep_idx += 1
+
+    def _infer_topic_from_content(
+        self,
+        question_text: str,
+        outline_text: str,
+        difficulty: QuestionDifficulty,
+    ) -> str:
+        """Infer an accurate 2-5 word Vietnamese topic label from both question and answer outline."""
+        combined = f"{question_text or ''} {outline_text or ''}".lower()
+        keyword_map = [
+            (("phạm vi", "ranh giới"), "Phạm vi nghiên cứu"),
+            (("hạn chế", "điểm yếu", "chưa triển khai", "hướng phát triển", "nâng cấp", "cải tiến"), "Hạn chế & Hướng phát triển"),
+            (("cefr", "sm-2", "spaced repetition", "thuật toán", "công thức", "tính điểm", "trọng số"), "Thuật toán & Mô hình tính toán"),
+            (("kiểm thử", "test", "kiểm chứng", "benchmark", "jmeter", "p95", "thông lượng"), "Kiểm thử & Kiểm chứng"),
+            (("bảo mật", "xác thực", "phân quyền", "jwt", "sanctum", "mã hóa", "an toàn", "khóa api"), "An toàn & Bảo mật"),
+            (("hiệu năng", "hiệu suất", "mở rộng", "chịu tải", "autoscaling", "cdn", "cache", "chi phí", "scalability"), "Hiệu năng & Mở rộng"),
+            (("postgresql", "mysql", "cơ sở dữ liệu", "csdl", "erd", "chuẩn hóa", "redis", "toàn vẹn dữ liệu"), "Thiết kế Cơ sở dữ liệu"),
+            (("khảo sát", "mẫu", "số liệu", "chi nhánh", "thống kê", "thu thập dữ liệu", "người dùng mục tiêu"), "Khảo sát & Dữ liệu thực tế"),
+            (("rủi ro", "ngoại lệ", "sự cố", "sai số", "biến động"), "Rủi ro & Xử lý ngoại lệ"),
+            (("quy trình", "luồng xử lý", "nghiệp vụ", "bóc tách", "phụ đề", "cơ chế xử lý"), "Quy trình & Cơ chế xử lý"),
+            (("kiến trúc", "mô hình", "mvc", "fastapi", "laravel", "react", "nền tảng", "module"), "Kiến trúc & Công nghệ"),
+            (("mục tiêu", "cấp thiết", "bối cảnh", "lý do chọn", "hiện trạng"), "Bối cảnh & Mục tiêu"),
+        ]
+        for keys, label in keyword_map:
+            if any(k in combined for k in keys):
+                return label
+
+        if difficulty == QuestionDifficulty.EASY:
+            return "Tổng quan đề tài"
+        if difficulty == QuestionDifficulty.HARD:
+            return "Phản biện & Đánh giá sâu"
+        return "Nội dung chuyên môn"
+
+    def _review_topic_competencies(self, questions: List[GeneratedQuestionItem]) -> None:
+        """
+        Review topic_competency after question + outline generation.
+        Corrects placeholder labels or copy-pasted example labels (e.g. 'Phạm vi nghiên cứu'
+        repeated on unrelated questions) while legitimately allowing multiple questions to
+        share the same topic when their actual content belongs to that topic.
+        """
+        if not questions:
+            return
+
+        label_counts: Dict[str, int] = {}
+        for q in questions:
+            key = (q.topic_competency or "").strip().lower()
+            label_counts[key] = label_counts.get(key, 0) + 1
+
+        # Detect copy-paste syndrome where one label dominates >= 4 questions and >= 45% of the set
+        dominant_copy_labels = {
+            lbl
+            for lbl, cnt in label_counts.items()
+            if cnt >= 4 and (cnt / len(questions)) >= 0.45
+        }
+
+        for q in questions:
+            cur_label = (q.topic_competency or "").strip()
+            cur_lower = cur_label.lower()
+            inferred = self._infer_topic_from_content(
+                q.question_text, q.expected_answer_outline, q.difficulty
+            )
+
+            # Fix if copy-pasted across unrelated questions, or placeholder, or blatantly mismatched
+            if cur_lower in dominant_copy_labels:
+                q.topic_competency = inferred
+            elif cur_lower == "phạm vi nghiên cứu" and inferred != "Phạm vi nghiên cứu":
+                q.topic_competency = inferred
+            elif len(cur_label) < 3 or len(cur_label) > 60:
+                q.topic_competency = inferred
+
+    def _finalize_verified_questions(
+        self,
+        scored_questions: List[Tuple[GeneratedQuestionItem, float]],
+        active_chunks: List[DocumentChunk],
+        target_count: int = 12,
+    ) -> List[GeneratedQuestionItem]:
+        """
+        Trim excess verified questions while preserving balanced Easy -> Medium -> Hard tiers,
+        diversify repeated openers, review topic labels using full question+outline context,
+        and sort monotonically by difficulty.
+        """
+        buckets: Dict[QuestionDifficulty, List[Tuple[GeneratedQuestionItem, float]]] = {
+            QuestionDifficulty.EASY: [],
+            QuestionDifficulty.MEDIUM: [],
+            QuestionDifficulty.HARD: [],
+        }
+        for pair in scored_questions:
+            buckets[pair[0].difficulty].append(pair)
+
+        # Keep strongest grounded questions at the front of each bucket so trimming drops weakest first
+        for tier in buckets:
+            buckets[tier].sort(key=lambda pair: pair[1], reverse=True)
+
+        easy_target = max(1, round(target_count * 0.25))
+        hard_target = max(1, round(target_count * 0.33))
+        med_target = max(1, target_count - easy_target - hard_target)
+        targets = {
+            QuestionDifficulty.EASY: easy_target,
+            QuestionDifficulty.MEDIUM: med_target,
+            QuestionDifficulty.HARD: hard_target,
+        }
+
+        while sum(len(v) for v in buckets.values()) > target_count:
+            trim_tier = max(
+                (QuestionDifficulty.MEDIUM, QuestionDifficulty.HARD, QuestionDifficulty.EASY),
+                key=lambda t: (len(buckets[t]) - targets[t], len(buckets[t])),
+            )
+            if buckets[trim_tier]:
+                buckets[trim_tier].pop()
+            else:
+                break
+
+        # Order within each tier chronologically by cited page number for natural defense flow
+        page_by_id = {c.id: (c.page_number or 10**9) for c in active_chunks}
+        ordered: List[GeneratedQuestionItem] = []
+        for tier in (QuestionDifficulty.EASY, QuestionDifficulty.MEDIUM, QuestionDifficulty.HARD):
+            tier_items = [q for q, _ in buckets[tier]]
+            tier_items.sort(
+                key=lambda q: min((page_by_id.get(cid, 10**9) for cid in q.source_chunk_ids), default=10**9)
+            )
+            ordered.extend(tier_items)
+
+        self._diversify_question_openers(ordered)
+        self._review_topic_competencies(ordered)
+        return ordered[:target_count]
 
     def _postprocess_questions(
         self,
