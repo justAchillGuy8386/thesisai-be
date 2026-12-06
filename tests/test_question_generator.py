@@ -1,13 +1,16 @@
 """
-Unit & Integration Tests for Bước 7.1: Question Generation Service & Pydantic Schemas.
+Unit & Integration Tests for Question Generation Service & Spoken-Aloud Quality Gate.
 Validates:
 1. Pydantic models for GeneratedQuestionItem and GeneratedQuestionSet.
-2. Question generation with mocked LLM output (checking JSON parsing, 3 difficulty tiers, chunk provenance).
-3. Graceful fallback generation when local LLM is offline or returns invalid JSON.
-4. Error handling when project does not exist or has no indexed chunks.
+2. Flexible target sizing & mocked LLM generation (accepting existing_questions, re-grounding, cognitive difficulty).
+3. Graceful fallback generation (adapted to document substance, passing spoken-aloud audit).
+4. Spoken-aloud audit: blocks leaked chunk IDs (#603/#742), blind formula refs without substance, CJK noise, and negation contradictions, while keeping concrete scenario questions (e.g. external ASR for unsubtitled videos) and accepting valid rewrites.
+5. Post-generation cognitive difficulty classification (listing limitations -> Easy; choice rationale -> Medium; limits of evidence / hypotheticals -> Hard).
+6. Multi-discipline generalization on a non-IT Economics survey thesis (single-branch sampling limitation).
+7. Error handling when project does not exist or has no indexed chunks.
 """
-import sys
 import os
+import sys
 
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -29,7 +32,8 @@ from app.schemas.question import (
 )
 from app.schemas.document import ChunkItem
 from app.schemas.knowledge_profile import KnowledgeProfileData
-from app.services.question_generator import question_generator_service, QuestionGeneratorService
+from app.services.question_generator import QuestionGeneratorService
+from app.services.embedding_service import embedding_service
 from app.repositories.chunk_repo import chunk_repo
 
 # Setup in-memory SQLite DB
@@ -47,6 +51,11 @@ ThesisProject.__table__.create(bind=test_engine)
 Document.__table__.create(bind=test_engine)
 DocumentChunk.__table__.create(bind=test_engine)
 ProjectKnowledgeProfile.__table__.create(bind=test_engine)
+
+
+def _offline_embed_batch(texts, batch_size=16):
+    """Deterministic offline embedding helper so tests run identically without Ollama."""
+    return [embedding_service._fallback_embedding(t) for t in texts]
 
 
 def setup_sample_project(db):
@@ -88,36 +97,51 @@ def setup_sample_project(db):
     chunks_data = [
         ChunkItem(
             chunk_index=0,
-            section_title="Chương 1: Tổng quan đề tài",
+            section_title="Chương 1: Tổng quan & Khảo sát thị trường",
             page_number=1,
-            text="Đề tài tập trung nghiên cứu giải pháp đặt món ăn trực tuyến tối ưu hóa thời gian đặt hàng.",
+            text=(
+                "Đề tài tập trung nghiên cứu giải pháp đặt món ăn trực tuyến tối ưu hóa thời gian đặt hàng. "
+                "Qua khảo sát thị trường giao đồ ăn tại địa phương, các quán nhỏ gặp rào cản chiết khấu cao trên siêu ứng dụng."
+            ),
         ),
         ChunkItem(
             chunk_index=1,
             section_title="Chương 2: Thiết kế Kiến trúc",
             page_number=15,
-            text="Hệ thống áp dụng mô hình MVC sử dụng framework Laravel PHP và cơ sở dữ liệu MySQL.",
+            text=(
+                "Hệ thống áp dụng mô hình MVC sử dụng framework Laravel PHP và cơ sở dữ liệu MySQL "
+                "nhằm chuẩn hóa quy trình xử lý đơn hàng và quản lý thực đơn theo thời gian thực."
+            ),
         ),
         ChunkItem(
             chunk_index=2,
             section_title="Chương 3: Cơ sở dữ liệu",
             page_number=25,
-            text="Lược đồ CSDL chuẩn 3NF gồm bảng users, dishes, orders, order_items và payments.",
+            text=(
+                "Lược đồ cơ sở dữ liệu chuẩn 3NF gồm bảng users, dishes, orders, order_items và payments, "
+                "sử dụng khóa ngoại và giao dịch để đảm bảo toàn vẹn dữ liệu đơn hàng."
+            ),
         ),
         ChunkItem(
             chunk_index=3,
-            section_title="Chương 4: Bảo mật & Tích hợp",
+            section_title="Chương 4: Bảo mật & Dịch vụ bên ngoài",
             page_number=40,
-            text="Tích hợp cổng PayOS và bảo vệ ứng dụng bằng CSRF Token và xác thực phân quyền Role-based.",
+            text=(
+                "Tích hợp cổng PayOS, xác thực phân quyền bằng CSRF Token và đối với video hướng dẫn chưa có phụ đề "
+                "hệ thống gọi dịch vụ ASR nhận dạng giọng nói bên ngoài thay vì tự huấn luyện mô hình riêng."
+            ),
         ),
         ChunkItem(
             chunk_index=4,
-            section_title="Chương 5: Đánh giá & Hạn chế",
+            section_title="Chương 5: Kiểm thử & Hạn chế",
             page_number=55,
-            text="Hệ thống chưa được kiểm thử tải đồng thời với số lượng lớn người dùng và chưa có microservices.",
+            text=(
+                "Thử nghiệm bước đầu với 50 người dùng đồng thời đạt thời gian phản hồi trung bình 210 ms. "
+                "Hệ thống chưa được kiểm thử ở quy mô tải lớn và chưa triển khai kiến trúc microservices."
+            ),
         ),
     ]
-    embs = [[0.01 * (i + j) for j in range(1024)] for i in range(len(chunks_data))]
+    embs = _offline_embed_batch([c.text for c in chunks_data])
     chunk_repo.bulk_create_chunks(
         db=db,
         project_id=project.id,
@@ -129,9 +153,9 @@ def setup_sample_project(db):
     profile_content = KnowledgeProfileData(
         summary="Đề tài Website đặt món ăn TA-Food phát triển trên nền tảng Laravel.",
         objectives=["Xây dựng hệ thống đặt món trực tuyến", "Tối ưu hóa quy trình quản lý thực đơn"],
-        methodology_and_tech=["Laravel", "PHP", "MySQL", "PayOS", "Bootstrap 5"],
+        methodology_and_tech=["Laravel", "PHP", "MySQL", "PayOS"],
         contributions=["Giải pháp đặt món tiện lợi", "Tích hợp thanh toán trực tuyến"],
-        defense_weaknesses=["Chưa kiểm thử tải cao (Load Testing)", "Chưa có Message Queue cho thông báo"],
+        defense_weaknesses=["Chưa kiểm thử tải cao", "Chưa tách dịch vụ"],
         anticipated_questions=[],
     )
 
@@ -145,6 +169,80 @@ def setup_sample_project(db):
     db.add(profile)
     db.commit()
 
+    return project
+
+
+def setup_economics_project(db, student_id: int):
+    project = ThesisProject(
+        student_id=student_id,
+        title="Phân tích các nhân tố ảnh hưởng đến sự hài lòng của khách hàng cá nhân đối với dịch vụ ngân hàng số",
+        topic="Kinh tế - Tài chính ngân hàng",
+        status="IN_PROGRESS",
+    )
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    doc = Document(
+        project_id=project.id,
+        original_filename="KhoaLuan_KinhTe.pdf",
+        mime_type="application/pdf",
+        storage_path="path/kinhte.pdf",
+        file_size=20480,
+        content_hash="hash_econ_11",
+        version=1,
+        processing_status="ready",
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+
+    chunks_data = [
+        ChunkItem(
+            chunk_index=0,
+            section_title="Chương 1: Bối cảnh nghiên cứu",
+            page_number=3,
+            text=(
+                "Chuyển đổi số ngân hàng làm thay đổi hành vi giao dịch của khách hàng cá nhân. "
+                "Đề tài hướng tới đo lường mức độ hài lòng và đề xuất hàm ý quản trị nâng cao tỷ lệ gắn bó."
+            ),
+        ),
+        ChunkItem(
+            chunk_index=1,
+            section_title="Chương 2: Mô hình nghiên cứu & Thang đo",
+            page_number=18,
+            text=(
+                "Mô hình hồi quy tuyến tính bội gồm 5 biến độc lập: Tin cậy, Phản hồi, Bảo mật, Tiện ích và Chi phí, "
+                "kiểm định độ tin cậy thang đo bằng hệ số Cronbach's Alpha và phân tích nhân tố khám phá EFA."
+            ),
+        ),
+        ChunkItem(
+            chunk_index=2,
+            section_title="Chương 3: Phương pháp chọn mẫu khảo sát",
+            page_number=32,
+            text=(
+                "Khảo sát bảng hỏi thực hiện theo phương pháp lấy mẫu thuận tiện với 220 khách hàng giao dịch trực tiếp "
+                "tại một chi nhánh duy nhất ở quận Đống Đa trong thời gian 3 tuần."
+            ),
+        ),
+        ChunkItem(
+            chunk_index=3,
+            section_title="Chương 4: Kết quả hồi quy & Hạn chế",
+            page_number=48,
+            text=(
+                "Kết quả hồi quy cho hệ số R bình phương hiệu chỉnh đạt 61.5%, trong đó biến Bảo mật và Tiện ích có tác động mạnh nhất. "
+                "Nghiên cứu chưa khảo sát nhóm khách hàng ở khu vực nông thôn và các chi nhánh tỉnh."
+            ),
+        ),
+    ]
+    embs = _offline_embed_batch([c.text for c in chunks_data])
+    chunk_repo.bulk_create_chunks(
+        db=db,
+        project_id=project.id,
+        document_id=doc.id,
+        chunks=chunks_data,
+        embeddings=embs,
+    )
     return project
 
 
@@ -177,138 +275,287 @@ def test_schema_validation():
 
 
 def test_question_generation_with_mocked_llm():
-    print("\n--- 2. Test Question Generation with Mocked LLM Output ---")
+    print("\n--- 2. Test Question Generation with Mocked LLM Output (Offline Safe) ---")
     db = TestingSessionLocal()
+    orig_embed = embedding_service.embed_batch
+    embedding_service.embed_batch = _offline_embed_batch
     try:
         project = setup_sample_project(db)
+        active_chunks = chunk_repo.get_active_chunks_by_project(db, project.id)
+        cid_map = [c.id for c in active_chunks]
 
-        # Mock LLM output
-        mock_json_content = """
-        {
-          "questions": [
-            {
-              "order_index": 1,
-              "question_text": "Trình bày mục tiêu chính của đồ án TA-Food?",
-              "difficulty": "easy",
-              "topic_competency": "Tổng quan đề tài",
-              "expected_answer_outline": "- Nêu bài toán đặt món ăn\\n- Nêu mục tiêu tự động hóa",
-              "source_chunk_ids": [1],
-              "recommended_seconds": 120
-            },
-            {
-              "order_index": 2,
-              "question_text": "Tại sao bạn lựa chọn Laravel thay vì Node.js?",
-              "difficulty": "medium",
-              "topic_competency": "Kiến trúc & Công nghệ",
-              "expected_answer_outline": "- Hệ sinh thái Eloquent ORM mạnh\\n- Blade templating nhanh",
-              "source_chunk_ids": [2],
-              "recommended_seconds": 120
-            },
-            {
-              "order_index": 3,
-              "question_text": "Điểm nghẽn chịu tải lớn nhất của hệ thống là gì khi có 10.000 user?",
-              "difficulty": "hard",
-              "topic_competency": "Xử lý tải & Tối ưu",
-              "expected_answer_outline": "- Database connection pool\\n- Cần bổ sung Redis cache",
-              "source_chunk_ids": [5],
-              "recommended_seconds": 120
-            }
-          ]
-        }
-        """
+        svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
 
-        svc = QuestionGeneratorService()
-        orig_call = svc._call_ollama_generate_questions
+        # Mock accepts optional existing_questions parameter
+        def fake_generate(project, profile_data, chunks, target_count=12, existing_questions=None):
+            if existing_questions:
+                return []
+            return [
+                GeneratedQuestionItem(
+                    order_index=1,
+                    question_text="Đề tài TA-Food tập trung vào bài toán nào và phạm vi triển khai được giới hạn ra sao?",
+                    difficulty=QuestionDifficulty.EASY,
+                    topic_competency="Phạm vi nghiên cứu",
+                    expected_answer_outline="- Nêu bài toán đặt món trực tuyến cho quán nhỏ\n- Nêu giới hạn phạm vi triển khai",
+                    source_chunk_ids=[cid_map[0]],
+                ),
+                GeneratedQuestionItem(
+                    order_index=2,
+                    question_text="Tại sao bạn quyết định chọn Laravel và MySQL thay vì Node.js cho quy trình xử lý đơn hàng?",
+                    difficulty=QuestionDifficulty.MEDIUM,
+                    topic_competency="Kiến trúc & Công nghệ",
+                    expected_answer_outline="- Giải thích mô hình MVC chuẩn hóa\n- Đảm bảo giao dịch đơn hàng toàn vẹn trên MySQL",
+                    source_chunk_ids=[cid_map[1]],
+                ),
+                GeneratedQuestionItem(
+                    order_index=3,
+                    question_text="Điểm nghẽn chịu tải lớn nhất của hệ thống đặt món nằm ở đâu khi có 10.000 người dùng đồng thời?",
+                    difficulty=QuestionDifficulty.HARD,
+                    topic_competency="Hiệu năng & Mở rộng",
+                    expected_answer_outline="- Phân tích điểm nghẽn kết nối cơ sở dữ liệu MySQL\n- Đề xuất hướng bổ sung bộ nhớ đệm và cân bằng tải",
+                    source_chunk_ids=[cid_map[4]],
+                ),
+            ]
 
-        # Patch call to return mock
-        svc._call_ollama_generate_questions = lambda project, profile_data, chunks, target_count: [
-            GeneratedQuestionItem(
-                order_index=1,
-                question_text="Trình bày mục tiêu chính của đồ án TA-Food?",
-                difficulty=QuestionDifficulty.EASY,
-                topic_competency="Tổng quan đề tài",
-                expected_answer_outline="- Nêu bài toán đặt món ăn\n- Nêu mục tiêu tự động hóa",
-                source_chunk_ids=[1],
-            ),
-            GeneratedQuestionItem(
-                order_index=2,
-                question_text="Tại sao bạn lựa chọn Laravel thay vì Node.js?",
-                difficulty=QuestionDifficulty.MEDIUM,
-                topic_competency="Kiến trúc & Công nghệ",
-                expected_answer_outline="- Hệ sinh thái Eloquent ORM mạnh\n- Blade templating nhanh",
-                source_chunk_ids=[2],
-            ),
-            GeneratedQuestionItem(
-                order_index=3,
-                question_text="Điểm nghẽn chịu tải lớn nhất của hệ thống là gì khi có 10.000 user?",
-                difficulty=QuestionDifficulty.HARD,
-                topic_competency="Xử lý tải & Tối ưu",
-                expected_answer_outline="- Database connection pool\n- Cần bổ sung Redis cache",
-                source_chunk_ids=[5],
-            ),
-        ]
+        svc._call_ollama_generate_questions = fake_generate
 
-        # In case fewer than 6 questions are returned by LLM, the service augments with heuristic generator
+        # Short 5-chunk document keeps the 3 verified LLM questions without wiping/padding fake templates
         result = svc.generate_questions_for_project(db, project.id, target_count=12)
 
-        assert result.total_questions >= 12
-        assert result.easy_count >= 3
-        assert result.medium_count >= 5
-        assert result.hard_count >= 3
+        assert result.total_questions == 3, f"Expected 3 verified questions kept, got {result.total_questions}"
+        assert result.easy_count == 1
+        assert result.medium_count == 1
+        assert result.hard_count == 1
         assert result.project_id == project.id
 
-        # Verify all questions have outlines and chunk IDs
         for q in result.questions:
             assert len(q.question_text) > 10
             assert len(q.expected_answer_outline) > 10
             assert len(q.source_chunk_ids) > 0
             assert q.recommended_seconds == 120
 
-        print(f"PASS: Question generator returned {result.total_questions} questions (Easy: {result.easy_count}, Med: {result.medium_count}, Hard: {result.hard_count})")
+        print(
+            f"PASS: Kept all {result.total_questions} verified LLM questions (Easy: {result.easy_count}, Med: {result.medium_count}, Hard: {result.hard_count})."
+        )
     finally:
+        embedding_service.embed_batch = orig_embed
+        db.close()
+
+
+def test_spoken_audit_blocks_chunk_leaks_and_keeps_asr():
+    print("\n--- 3. Test Spoken-Aloud Audit: Blocks 4 Chunk Leaks & Blind Refs, Keeps Clean ASR ---")
+    db = TestingSessionLocal()
+    orig_embed = embedding_service.embed_batch
+    embedding_service.embed_batch = _offline_embed_batch
+    try:
+        project = db.query(ThesisProject).first()
+        active_chunks = chunk_repo.get_active_chunks_by_project(db, project.id)
+        cid_map = [c.id for c in active_chunks]
+
+        # Unused port ensures offline mode: unrewritten flawed candidates MUST be blocked, never regex-mutilated
+        svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+
+        candidates = [
+            # 4 real leaked questions from Session #45 (plus CJK noise in outline #1)
+            GeneratedQuestionItem(
+                order_index=1,
+                question_text="Từ chunk #603, tác giả đã khảo sát hiện trạng thị trường giao đồ ăn trực tuyến như thế nào?",
+                difficulty=QuestionDifficulty.MEDIUM,
+                topic_competency="Khảo sát",
+                expected_answer_outline="- Nêu rõ các thông tin về doanh thu và增长率 của thị trường.",
+                source_chunk_ids=[cid_map[0]],
+            ),
+            GeneratedQuestionItem(
+                order_index=2,
+                question_text="Theo chunk #633, hệ thống đã tích hợp các module chức năng nào quan trọng?",
+                difficulty=QuestionDifficulty.MEDIUM,
+                topic_competency="Chức năng",
+                expected_answer_outline="- Quản lý thực đơn và đơn hàng.",
+                source_chunk_ids=[cid_map[1]],
+            ),
+            GeneratedQuestionItem(
+                order_index=3,
+                question_text="Chunk #757 đã giới thiệu các hạn chế của hệ thống như thế nào?",
+                difficulty=QuestionDifficulty.HARD,
+                topic_competency="Hạn chế",
+                expected_answer_outline="- Chưa kiểm thử tải lớn.",
+                source_chunk_ids=[cid_map[4]],
+            ),
+            GeneratedQuestionItem(
+                order_index=4,
+                question_text="Chunk #742 đã chỉ ra kết quả kiểm thử hiệu năng như thế nào?",
+                difficulty=QuestionDifficulty.HARD,
+                topic_competency="Kiểm thử",
+                expected_answer_outline="- Thời gian phản hồi 210 ms với 50 người dùng.",
+                source_chunk_ids=[cid_map[4]],
+            ),
+            # Blind formula reference whose chunk does NOT contain formulas (2.2)/(2.3) -> must drop
+            GeneratedQuestionItem(
+                order_index=5,
+                question_text="Công thức tính điểm sử dụng hai phương pháp khác nhau. Mô tả công thức (2.2) và công thức (2.3).",
+                difficulty=QuestionDifficulty.MEDIUM,
+                topic_competency="Thuật toán",
+                expected_answer_outline="- Nêu công thức 2.2 và 2.3.",
+                source_chunk_ids=[cid_map[0]],
+            ),
+            # Negation contradiction: chunk[4] says "chưa được kiểm thử ở quy mô tải lớn" -> must drop
+            GeneratedQuestionItem(
+                order_index=6,
+                question_text="Bạn đã thực hiện kiểm thử nào ở quy mô tải lớn?",
+                difficulty=QuestionDifficulty.HARD,
+                topic_competency="Kiểm thử",
+                expected_answer_outline="- Xác minh hệ thống chịu tải lớn.",
+                source_chunk_ids=[cid_map[4]],
+            ),
+            # MUST KEEP: Concrete scenario + decision question (ASR for unsubtitled videos)
+            GeneratedQuestionItem(
+                order_index=7,
+                question_text="Lý do gì đã dẫn đến việc sử dụng dịch vụ ASR bên ngoài cho video chưa có phụ đề?",
+                difficulty=QuestionDifficulty.MEDIUM,
+                topic_competency="Quy trình & Cơ chế xử lý",
+                expected_answer_outline=(
+                    "- Video chưa có phụ đề cần nhận dạng giọng nói tự động.\n"
+                    "- Dùng dịch vụ ASR bên ngoài giúp tiết kiệm chi phí huấn luyện mô hình riêng."
+                ),
+                source_chunk_ids=[cid_map[3]],
+            ),
+        ]
+
+        audited = svc._audit_and_refine_spoken_questions(
+            project=project,
+            questions=candidates,
+            active_chunks=active_chunks,
+            allow_llm_rewrite=True,
+        )
+        assert len(audited) == 1, f"Expected only the clean ASR question to survive offline audit, got {len(audited)}: {[q.question_text for q in audited]}"
+        assert "ASR" in audited[0].question_text
+        assert "chunk" not in audited[0].question_text.lower()
+
+        # Also verify that when LLM rewrite succeeds cleanly, a flawed chunk-leaked question IS salvaged
+        svc._call_ollama_rewrite_questions = lambda proj, items: {
+            items[0][0]: {
+                "question_text": "Qua khảo sát thị trường giao đồ ăn tại địa phương, phát hiện nào ảnh hưởng nhiều nhất đến thiết kế hệ thống của bạn?",
+                "expected_answer_outline": "- Rào cản chiết khấu cao trên siêu ứng dụng đối với quán nhỏ.\n- Thiết kế website đặt món trực tiếp tối ưu thời gian.",
+            }
+        }
+        salvaged = svc._audit_and_refine_spoken_questions(
+            project=project,
+            questions=[candidates[0]],
+            active_chunks=active_chunks,
+            allow_llm_rewrite=True,
+        )
+        assert len(salvaged) == 1
+        assert "chunk" not in salvaged[0].question_text.lower()
+        assert "增长率" not in salvaged[0].expected_answer_outline
+
+        print("PASS: Blocked all 4 chunk-leaked questions, blind formula ref, and negation trap; kept ASR & verified clean rewrite.")
+    finally:
+        embedding_service.embed_batch = orig_embed
+        db.close()
+
+
+def test_cognitive_difficulty_and_non_it_economics_project():
+    print("\n--- 4. Test Post-Hoc Cognitive Difficulty & Non-IT Economics Thesis ---")
+    db = TestingSessionLocal()
+    orig_embed = embedding_service.embed_batch
+    embedding_service.embed_batch = _offline_embed_batch
+    try:
+        it_proj = db.query(ThesisProject).first()
+        econ_proj = setup_economics_project(db, student_id=it_proj.student_id)
+        econ_chunks = chunk_repo.get_active_chunks_by_project(db, econ_proj.id)
+        ec_ids = [c.id for c in econ_chunks]
+
+        svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+
+        # Notice: Q1 is mislabeled 'hard' by LLM even though it only asks to list limitations -> classifier must downgrade to EASY!
+        # Q3 asks about single-branch sampling generalizability -> classifier must classify as HARD!
+        def fake_econ_llm(project, profile_data, chunks, target_count=12, existing_questions=None):
+            if existing_questions:
+                return []
+            return [
+                GeneratedQuestionItem(
+                    order_index=1,
+                    question_text="Đề tài đã chỉ ra những hạn chế nào về phạm vi khảo sát hiện tại?",
+                    difficulty=QuestionDifficulty.HARD,  # Deliberate wrong LLM label!
+                    topic_competency="Hạn chế nghiên cứu",
+                    expected_answer_outline="- Chưa khảo sát nhóm khách hàng nông thôn.\n- Mới khảo sát tại một chi nhánh.",
+                    source_chunk_ids=[ec_ids[3]],
+                ),
+                GeneratedQuestionItem(
+                    order_index=2,
+                    question_text="Vì sao bạn lựa chọn 5 biến độc lập trong mô hình hồi quy bội và kiểm định thang đo bằng Cronbach's Alpha kết hợp EFA?",
+                    difficulty=QuestionDifficulty.EASY,  # Deliberate wrong LLM label!
+                    topic_competency="Phương pháp nghiên cứu",
+                    expected_answer_outline="- Giải thích cơ sở lý thuyết chọn 5 nhân tố.\n- Vai trò loại biến rác của Cronbach's Alpha và hội tụ nhân tố EFA.",
+                    source_chunk_ids=[ec_ids[1]],
+                ),
+                GeneratedQuestionItem(
+                    order_index=3,
+                    question_text="Việc chỉ lấy mẫu thuận tiện 220 khách hàng tại một chi nhánh duy nhất ở quận Đống Đa ảnh hưởng thế nào đến kết luận về toàn bộ khách hàng của ngân hàng?",
+                    difficulty=QuestionDifficulty.MEDIUM,  # Deliberate wrong LLM label!
+                    topic_competency="Độ tin cậy & Giới hạn mẫu",
+                    expected_answer_outline="- Phân tích sai lệch chọn mẫu theo khu vực địa lý và đặc thù dân cư.\n- Chỉ rõ giới hạn khái quát hóa kết quả hồi quy R bình phương 61.5%.",
+                    source_chunk_ids=[ec_ids[2]],
+                ),
+            ]
+
+        svc._call_ollama_generate_questions = fake_econ_llm
+        res = svc.generate_questions_for_project(db, econ_proj.id, target_count=12)
+
+        assert res.total_questions == 3
+        assert res.easy_count == 1, f"Listing limitations should downgrade to EASY, got counts {res.easy_count}/{res.medium_count}/{res.hard_count}"
+        assert res.medium_count == 1
+        assert res.hard_count == 1
+        # Verify monotonic ordering Easy -> Medium -> Hard
+        assert [q.difficulty for q in res.questions] == [
+            QuestionDifficulty.EASY,
+            QuestionDifficulty.MEDIUM,
+            QuestionDifficulty.HARD,
+        ]
+        assert "một chi nhánh" in res.questions[-1].question_text
+
+        print("PASS: Cognitive difficulty classifier & Economics thesis verified (Easy -> Medium -> Hard).")
+    finally:
+        embedding_service.embed_batch = orig_embed
         db.close()
 
 
 def test_question_generation_fallback():
-    print("\n--- 3. Test Question Generation Heuristic Fallback ---")
+    print("\n--- 5. Test Question Generation Heuristic Fallback (Adapted to Document Size) ---")
     db = TestingSessionLocal()
+    orig_embed = embedding_service.embed_batch
+    embedding_service.embed_batch = _offline_embed_batch
     try:
         project = db.query(ThesisProject).first()
-        svc = QuestionGeneratorService()
-        # Force LLM failure
+        svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
         svc._call_ollama_generate_questions = lambda *args, **kwargs: []
 
         result = svc.generate_questions_for_project(db, project.id, target_count=12)
 
-        assert result.total_questions == 12
-        assert result.easy_count == 3
-        assert result.medium_count == 6
-        assert result.hard_count == 3
-
-        # Verify order indices are 1..12
+        # Fixture has 5 substantive chunks -> effective_target adapts to 5 (no bloated 12-question padding on short docs)
+        assert result.total_questions == 5, f"Expected 5 questions adapted to 5-chunk doc, got {result.total_questions}"
         indices = [q.order_index for q in result.questions]
-        assert indices == list(range(1, 13))
+        assert indices == list(range(1, result.total_questions + 1))
 
-        # Check that project title is embedded in the questions
-        first_q = result.questions[0]
-        assert "TA-Food" in first_q.question_text
-        assert first_q.difficulty == QuestionDifficulty.EASY
-        assert "Tổng quan" in first_q.topic_competency
+        # Every fallback question must also pass the spoken-aloud audit and monotonic difficulty order
+        ranks = {"easy": 0, "medium": 1, "hard": 2}
+        diff_ranks = [ranks[q.difficulty.value] for q in result.questions]
+        assert diff_ranks == sorted(diff_ranks)
+        for q in result.questions:
+            status, reason = svc._detect_spoken_question_issues(q.question_text, [], [])
+            assert status == "ok", f"Fallback question failed spoken audit ({reason}): {q.question_text}"
 
-        hard_q = result.questions[-1]
-        assert hard_q.difficulty == QuestionDifficulty.HARD
-        assert len(hard_q.expected_answer_outline) > 0
-
-        print("PASS: Heuristic fallback generated full 12-question defense suite.")
+        print(f"PASS: Heuristic fallback generated {result.total_questions} audited questions for 5-chunk fixture.")
     finally:
+        embedding_service.embed_batch = orig_embed
         db.close()
 
 
 def test_question_generation_error_handling():
-    print("\n--- 4. Test Question Generation Error Handling ---")
+    print("\n--- 6. Test Question Generation Error Handling ---")
     db = TestingSessionLocal()
     try:
-        svc = QuestionGeneratorService()
+        svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
 
         # Non-existent project
         try:
@@ -342,13 +589,14 @@ def test_question_generation_error_handling():
 
 if __name__ == "__main__":
     print("==================================================")
-    print("RUNNING STEP 7.1 TESTS: QUESTION GENERATION SERVICE")
+    print("RUNNING QUESTION GENERATION & SPOKEN AUDIT TESTS")
     print("==================================================")
     test_schema_validation()
     test_question_generation_with_mocked_llm()
+    test_spoken_audit_blocks_chunk_leaks_and_keeps_asr()
+    test_cognitive_difficulty_and_non_it_economics_project()
     test_question_generation_fallback()
     test_question_generation_error_handling()
     print("\n==================================================")
-    print(" ALL STEP 7.1 QUESTION GENERATION TESTS PASSED!")
+    print(" ALL QUESTION GENERATION TESTS PASSED!")
     print("==================================================")
-

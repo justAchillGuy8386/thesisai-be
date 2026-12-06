@@ -97,17 +97,23 @@ class QuestionGeneratorService:
         except Exception as e:
             logger.warning(f"Ollama question generation encountered error: {e}.")
 
-        # 5. Verify premises & re-ground citations via Retriever, then deduplicate by answer equivalence
+        # 5. Audit spoken-aloud quality (rewriting salvageable flaws via source text), verify premises & re-ground
+        audited_questions = self._audit_and_refine_spoken_questions(
+            project=project,
+            questions=raw_questions,
+            active_chunks=active_chunks,
+            allow_llm_rewrite=True,
+        )
         verified_scored = self._verify_and_reground_questions(
             db=db,
             project=project,
-            questions=raw_questions,
+            questions=audited_questions,
             active_chunks=active_chunks,
         )
         deduped_scored = self._deduplicate_by_answer_equivalence(verified_scored)
 
-        # 6. Targeted top-up (max 1 extra LLM call) from uncovered thesis sections only if substantially short (< 70% of target)
-        topup_threshold = max(6, round(effective_target * 0.70))
+        # 6. Targeted top-up (max 1 extra LLM call) from uncovered thesis sections if short of target on a full thesis
+        topup_threshold = max(6, round(effective_target * 0.67))
         if (
             0 < len(deduped_scored) < topup_threshold
             and len(substantive_chunks) >= effective_target
@@ -137,10 +143,16 @@ class QuestionGeneratorService:
                         existing_questions=[q for q, _ in deduped_scored],
                     )
                     if extra_raw:
+                        extra_audited = self._audit_and_refine_spoken_questions(
+                            project=project,
+                            questions=extra_raw,
+                            active_chunks=active_chunks,
+                            allow_llm_rewrite=True,
+                        )
                         extra_verified = self._verify_and_reground_questions(
                             db=db,
                             project=project,
-                            questions=extra_raw,
+                            questions=extra_audited,
                             active_chunks=active_chunks,
                         )
                         deduped_scored = self._deduplicate_by_answer_equivalence(
@@ -154,12 +166,28 @@ class QuestionGeneratorService:
             logger.info(
                 f"No verified LLM questions available for project #{project_id}; falling back to heuristic generator."
             )
-            questions = self._build_heuristic_questions(
+            fallback_raw = self._build_heuristic_questions(
                 project=project,
                 profile_data=profile_data,
                 chunks=sample_chunks,
                 target_count=effective_target,
             )
+            questions = self._audit_and_refine_spoken_questions(
+                project=project,
+                questions=fallback_raw,
+                active_chunks=active_chunks,
+                allow_llm_rewrite=False,
+            )
+            for q in questions:
+                q.difficulty = self._classify_cognitive_difficulty(
+                    q.question_text, q.expected_answer_outline
+                )
+            rank = {
+                QuestionDifficulty.EASY: 0,
+                QuestionDifficulty.MEDIUM: 1,
+                QuestionDifficulty.HARD: 2,
+            }
+            questions.sort(key=lambda item: rank.get(item.difficulty, 1))
         else:
             questions = self._finalize_verified_questions(
                 scored_questions=deduped_scored,
@@ -410,47 +438,50 @@ class QuestionGeneratorService:
 
         major_str = project.topic or "đào tạo Đại học"
         system_prompt = (
-            f"Bạn là Chuyên gia Khảo thí của Hệ thống Luyện tập Bảo vệ Đồ Án / Khóa Luận Tốt Nghiệp chuyên ngành {major_str}.\n"
-            f"Nhiệm vụ: Đọc kỹ CÁC ĐOẠN TRÍCH TÀI LIỆU (CHUNKS) trải dài từ đầu đến cuối đề tài để sinh bộ câu hỏi bảo vệ (mục tiêu {target_count} câu) "
-            f"bám sát những gì tác giả THỰC SỰ đã làm, đã lựa chọn, đã mô tả, đã đo đạc hoặc tự thừa nhận hạn chế.\n"
-            f"Xếp thứ tự độ khó tăng dần: khoảng {easy_target} câu 'easy' -> {medium_target} câu 'medium' -> {hard_target} câu 'hard'.\n\n"
-            "6 KIỂU LẬP LUẬN HỘI ĐỒNG DÙNG CHUNG MỌI NGÀNH (CHỌN NỘI DUNG TỪ CHUNKS THẬT, KHÔNG ÉP HỎI CHỦ ĐỀ TÀI LIỆU KHÔNG CÓ):\n"
-            "- Nhóm 'easy' (làm rõ bài toán & phạm vi): Bối cảnh thực tiễn, mục tiêu cốt lõi, đối tượng thụ hưởng hoặc ranh giới phạm vi được nêu trong tài liệu.\n"
-            "- Nhóm 'medium' (kiểm tra quyết định & cơ chế thật):\n"
-            "  + Căn cứ lựa chọn: Lý do chọn phương pháp, công cụ, thuật toán, mô hình hoặc thiết kế mẫu cụ thể có trong CHUNKS thay vì phương án khác.\n"
-            "  + Cơ chế & quy trình: Cách vận hành, công thức, cấu trúc dữ liệu hoặc luồng xử lý cụ thể đã được mô tả trong CHUNKS.\n"
-            "  + Bằng chứng & đo lường (chỉ hỏi nếu CHUNKS có kết quả/số liệu/khảo sát): Ý nghĩa của kết quả đo và cách thu thập dữ liệu.\n"
-            "- Nhóm 'hard' (phản biện sâu & giới hạn bằng chứng):\n"
-            "  + Giới hạn kết luận: Từ phạm vi mẫu, điều kiện thử nghiệm hoặc số liệu thực tế trong tài liệu, kết luận được đến đâu và cần đo thêm gì?\n"
-            "  + Tình huống giả định & đánh đổi: Đặt giả định tường minh ('Nếu...', 'Giả sử...') gắn trực tiếp với cơ chế thật trong tài liệu, hoặc hỏi về hạn chế/rủi ro đã thừa nhận và hướng cải tiến.\n\n"
-            "QUY TẮC BẮT BUỘC:\n"
-            "1. TUYỆT ĐỐI KHÔNG BỊA TIỀN ĐỀ: Không mặc định tác giả đã làm kiểm thử, bảo mật, khảo sát hay đạt kết quả mà CHUNKS không hề nhắc tới. "
-            "Nếu muốn hỏi vượt ra ngoài những gì tài liệu đã chứng minh, BẮT BUỘC diễn đạt rõ là tình huống giả định ('Nếu mở rộng...', 'Giả sử...').\n"
-            "2. PHỦ ĐỀU TOÀN TÀI LIỆU: Khai thác đều các đoạn trích từ đầu đến cuối danh sách CHUNKS (cả phần giữa, cài đặt/thuật toán, kết quả và kết luận), tránh dồn nhiều câu vào cùng 1 chunk.\n"
-            "3. KHÔNG LẶP CÂU TRẢ LỜI: Mỗi câu phải kiểm tra một vấn đề hoặc một loại bằng chứng khác nhau — sinh viên KHÔNG thể dùng cùng một câu trả lời cho 2 câu. "
-            "Đa dạng cách mở đầu câu hỏi (không lặp quá 2 lần 'Bạn có thể...', 'Phân tích và đánh giá...'), xưng 'bạn' (tuyệt đối không xưng 'mình' hay 'tôi').\n"
-            "4. Trường 'topic_competency': Cụm từ TIẾNG VIỆT ngắn gọn (2-5 từ) phản ánh ĐÚNG chủ đề của câu hỏi và dàn ý (TUYỆT ĐỐI không sao chép y nguyên 1 nhãn mẫu cho các câu khác chủ đề). "
-            "Có thể có nhiều câu cùng chủ đề cốt lõi nếu chúng thực sự cùng chủ đề nhưng hỏi hai khía cạnh/bằng chứng khác nhau.\n"
-            "5. Trường 'expected_answer_outline' (BẮT BUỘC KHÔNG ĐƯỢC BỎ TRỐNG): Ghi 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...) chỉ rõ luận điểm và dẫn chứng cụ thể cần nêu để trả lời câu đó.\n"
-            "6. Trường 'source_chunk_ids': Mảng số nguyên chunk_id CÓ THẬT trong danh sách CHUNKS thực sự chứa nội dung liên quan trực tiếp đến câu hỏi đó.\n"
-            f"7. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' (mục tiêu {target_count} phần tử), đầy đủ mọi trường kể cả 'expected_answer_outline'. KHÔNG viết thêm chữ nào ngoài JSON.\n"
-            "Định dạng JSON:\n"
+            f"Bạn là Giảng viên Phản biện trong Hội đồng Bảo vệ Đồ Án / Khóa Luận Tốt Nghiệp chuyên ngành {major_str}.\n"
+            f"Nhiệm vụ: Đọc các đoạn nội dung trích từ đồ án của sinh viên và đặt bộ câu hỏi vấn đáp trực tiếp (mục tiêu {target_count} câu) "
+            f"để sinh viên bảo vệ những lựa chọn, cơ chế, kết quả thực nghiệm và giới hạn thực tế trong công trình của mình.\n\n"
+            "NGUYÊN TẮC CỐT LÕI KHI ĐẶT CÂU HỎI VẤN ĐÁP (ĐỌC THÀNH TIẾNG TRƯỚC HỘI ĐỒNG):\n"
+            "1. HỎI ĐỂ BẢO VỆ ĐỒ ÁN, KHÔNG HỎI ĐỌC CHÉP LẠI VĂN BẢN:\n"
+            "   - Tránh các câu bắt sinh viên kể lại hoặc định nghĩa lại đoạn văn ('Mô tả công nghệ X và lợi ích của nó', 'Mô tả công thức 2.2', 'Trình bày kết quả kiểm thử').\n"
+            "   - Hãy chuyển sang câu hỏi lập luận:\n"
+            "     + Về khảo sát/bối cảnh: 'Qua khảo sát thực tế, phát hiện nào ảnh hưởng nhiều nhất đến thiết kế giải pháp của bạn và thể hiện cụ thể ở đâu?'\n"
+            "     + Về lựa chọn phương pháp/công cụ: 'Yêu cầu dữ liệu hoặc bài toán cụ thể nào khiến bạn quyết định chọn [phương pháp/công cụ X]? Hãy lấy một chức năng hoặc trường hợp cụ thể để giải thích?'\n"
+            "     + Về công thức/quy trình: 'Hãy lấy một trường hợp đầu vào cụ thể và giải thích cách cơ chế/phương pháp tính của bạn xử lý trường hợp đó?'\n"
+            "     + Về kết quả đo/mẫu khảo sát: 'Từ kết quả thử nghiệm/khảo sát hiện có, bạn có thể khẳng định chắc chắn kết luận nào và kết luận nào vẫn cần đo kiểm thêm?'\n"
+            "     + Về giả định/đánh đổi: 'Nếu [điều kiện biên/quy mô thay đổi], khâu nào chịu ảnh hưởng đầu tiên và bạn ưu tiên đánh đổi yếu tố nào?'\n"
+            "2. TIÊU CHUẨN ĐỌC THÀNH TIẾNG (CỰC KỲ QUAN TRỌNG):\n"
+            "   - Giảng viên đọc thẳng câu hỏi cho sinh viên nghe mà không cần mở tài liệu tra số hiệu.\n"
+            "   - TUYỆT ĐỐI CẤM viết mã nguồn ('S1', 'S2', 'chunk', '#123', 'đoạn trích'), cấm hỏi theo vị trí mục lục ('Mục 2 nói gì', 'Chương 1 trình bày gì'), cấm gọi số hiệu trơ trọi ('công thức 2.2', 'bảng 3.3', 'hình 2.1') mà không nêu nội dung của nó, và TUYỆT ĐỐI CẤM hỏi ngôi thứ ba ('tác giả đã...').\n"
+            "   - Luôn hỏi trực tiếp sinh viên bằng ngôi 'bạn', 100% tiếng Việt tự nhiên (tuyệt đối không dùng chữ Hán).\n"
+            "3. KHÔNG BỊA TIỀN ĐỀ & KHÔNG LẶP ĐÁP ÁN:\n"
+            "   - Chỉ dựa trên việc sinh viên thực sự đã làm trong các đoạn nguồn; nếu hỏi mở rộng vượt phạm vi đã làm, bắt buộc mở đầu bằng giả định ('Nếu...', 'Giả sử...').\n"
+            "   - Không đặt hai câu mà sinh viên có thể dùng cùng một câu trả lời.\n"
+            "4. Cấu trúc JSON trả về:\n"
+            "   - 'question_text': Lời hỏi trực tiếp, tự nhiên, đầy đủ ngữ cảnh khi nghe bằng tai, kết thúc bằng dấu '?'.\n"
+            "   - 'difficulty': 'easy' | 'medium' | 'hard'.\n"
+            "   - 'topic_competency': Danh từ chỉ chủ đề chuyên môn ngắn gọn 2-4 từ (ví dụ: 'Phạm vi đề tài', 'Cơ chế tính điểm', 'Lựa chọn PostgreSQL', 'Độ tin cậy kiểm thử') — KHÔNG ghi động từ hướng dẫn như 'Giải thích cơ chế...'.\n"
+            "   - 'expected_answer_outline': BẮT BUỘC 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...) nêu luận điểm và bằng chứng sinh viên cần trình bày.\n"
+            "   - 'source_refs': Mảng mã đoạn nguồn tương ứng (ví dụ ['S1', 'S4']) — chỉ điền ở trường JSON này, TUYỆT ĐỐI không viết vào 'question_text'.\n"
+            "   - 'recommended_seconds': 120\n"
+            f"5. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' (mục tiêu {target_count} phần tử), KHÔNG viết chữ nào ngoài JSON.\n"
+            "Ví dụ định dạng JSON:\n"
             "{\n"
             '  "questions": [\n'
             '    {\n'
             '      "order_index": 1,\n'
-            '      "question_text": "Từ phạm vi thực tế nêu trong báo cáo, ranh giới triển khai của đề tài được xác định như thế nào?",\n'
-            '      "difficulty": "easy",\n'
-            '      "topic_competency": "Phạm vi nghiên cứu",\n'
-            '      "expected_answer_outline": "- Nêu rõ các hạng mục trọng tâm đã thực hiện.\\n- Chỉ rõ các nội dung nằm ngoài phạm vi và lý do giới hạn.",\n'
-            '      "source_chunk_ids": [101],\n'
+            '      "question_text": "Với trường hợp dữ liệu đầu vào bị thiếu thông tin phụ trợ, vì sao bạn chọn giải pháp xử lý qua dịch vụ bên ngoài thay vì tự xây dựng mô hình riêng?",\n'
+            '      "difficulty": "medium",\n'
+            '      "topic_competency": "Lựa chọn giải pháp xử lý",\n'
+            '      "expected_answer_outline": "- Phân tích giới hạn của nguồn dữ liệu ban đầu.\\n- Giải thích đánh đổi về chi phí, độ chính xác và thời gian phát triển khi dùng dịch vụ ngoài.",\n'
+            '      "source_refs": ["S3"],\n'
             '      "recommended_seconds": 120\n'
             '    }\n'
             '  ]\n'
             "}"
         )
 
-        # Context builder
+        # Context builder using clean S1..Sn aliases (hides internal DB chunk IDs completely)
         context_parts = [
             f"=== THÔNG TIN ĐỀ TÀI ===",
             f"Tên đề tài: {project.title}",
@@ -458,7 +489,7 @@ class QuestionGeneratorService:
         ]
 
         if profile_data and not existing_questions:
-            context_parts.append("\n=== HỒ SƠ TRI THỨC ĐỒ ÁN (TÓM TẮT THAM KHẢO) ===")
+            context_parts.append("\n=== TÓM TẮT ĐỀ TÀI ===")
             context_parts.append(f"Tóm tắt: {profile_data.summary}")
             if profile_data.objectives:
                 context_parts.append(f"Mục tiêu: {'; '.join(profile_data.objectives[:3])}")
@@ -468,27 +499,31 @@ class QuestionGeneratorService:
             for idx, eq in enumerate(existing_questions, start=1):
                 context_parts.append(f"- Đã hỏi #{idx}: {eq.question_text}")
 
-        context_parts.append("\n=== CÁC ĐOẠN TRÍCH TÀI LIỆU CĂN CỨ (CHỈ ĐẶT CÂU HỎI TỪ ĐÂY) ===")
+        context_parts.append("\n=== NỘI DUNG TRÍCH TỪ ĐỒ ÁN CỦA SINH VIÊN ===")
+        alias_to_chunk: Dict[str, DocumentChunk] = {}
         valid_chunk_ids = set()
-        for c in chunks:
+        for idx, c in enumerate(chunks, start=1):
+            alias = f"S{idx}"
+            alias_to_chunk[alias] = c
             valid_chunk_ids.add(c.id)
             preview = re.sub(r"\s+", " ", (c.text or "").strip())[:360]
             context_parts.append(
-                f"- [Chunk #{c.id} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}"
+                f"- [{alias} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}"
             )
 
         if existing_questions:
             user_content = (
                 f"{chr(10).join(context_parts)}\n\n"
-                f"Hãy sinh thêm tối đa {target_count} câu hỏi MỚI hoàn toàn từ các CHUNKS chưa khai thác ở trên, "
-                f"KHÔNG lặp lại ý hoặc dàn ý của các câu đã hỏi. Mỗi câu trích đúng chunk_id tương ứng và điền đủ 'expected_answer_outline' (2-3 gạch đầu dòng), dưới dạng JSON hợp lệ."
+                f"Hãy đặt thêm tối đa {target_count} câu hỏi vấn đáp MỚI trực tiếp cho sinh viên ('bạn') từ các đoạn nội dung trên, "
+                f"KHÔNG trùng đáp án với các câu đã hỏi, KHÔNG nhắc mã S1/S2 hay số hiệu công thức/bảng trơ trọi trong 'question_text', điền đủ 'expected_answer_outline' và 'source_refs' dưới dạng JSON hợp lệ."
             )
         else:
             user_content = (
                 f"{chr(10).join(context_parts)}\n\n"
-                f"Hãy đọc kỹ các CHUNKS từ đầu đến cuối và sinh tối đa {target_count} câu hỏi bảo vệ bám sát chi tiết có thật "
-                f"(khoảng {easy_target} 'easy' -> {medium_target} 'medium' -> {hard_target} 'hard'). "
-                f"Không bịa tiền đề ngoài tài liệu, mỗi câu trích đúng chunk_id tương ứng, dàn ý 'expected_answer_outline' (2-3 gạch đầu dòng) không được rỗng và không trùng lặp ý giữa các câu, dưới dạng JSON hợp lệ."
+                f"Hãy đặt tối đa {target_count} câu hỏi vấn đáp bảo vệ trực tiếp cho sinh viên ('bạn') trải đều các đoạn nội dung từ đầu đến cuối "
+                f"(khoảng {easy_target} câu 'easy', {medium_target} câu 'medium', {hard_target} câu 'hard'). "
+                f"Câu hỏi phải tự nhiên khi đọc thành tiếng (tuyệt đối không viết mã S1/S2, chữ 'chunk', chữ 'tác giả' hay số hiệu công thức/bảng trơ trọi vào 'question_text'), "
+                f"điền đầy đủ 'expected_answer_outline' (2-3 gạch đầu dòng) và 'source_refs' dưới dạng JSON hợp lệ."
             )
 
         payload = {
@@ -531,17 +566,24 @@ class QuestionGeneratorService:
                 else:
                     difficulty = QuestionDifficulty.MEDIUM
 
-                # Keep ONLY valid chunk IDs actually cited by LLM — NEVER assign fake sequential fallback chunks
-                c_ids = item.get("source_chunk_ids", [])
-                if not isinstance(c_ids, list):
-                    c_ids = [c_ids] if c_ids is not None else []
-                clean_chunk_ids = [
-                    int(cid)
-                    for cid in c_ids
-                    if isinstance(cid, (int, str))
-                    and str(cid).isdigit()
-                    and (not valid_chunk_ids or int(cid) in valid_chunk_ids)
-                ]
+                # Resolve S1..Sn source_refs (or legacy source_chunk_ids) to real chunk IDs — NEVER assign fake sequential fallback chunks
+                raw_refs = item.get("source_refs")
+                if raw_refs is None:
+                    raw_refs = item.get("source_chunk_ids", [])
+                if not isinstance(raw_refs, list):
+                    raw_refs = [raw_refs] if raw_refs is not None else []
+
+                clean_chunk_ids: List[int] = []
+                for ref in raw_refs:
+                    ref_str = str(ref or "").strip().upper().lstrip("#")
+                    if ref_str in alias_to_chunk:
+                        cid_val = alias_to_chunk[ref_str].id
+                        if cid_val not in clean_chunk_ids:
+                            clean_chunk_ids.append(cid_val)
+                    elif ref_str.isdigit():
+                        cid_int = int(ref_str)
+                        if (not valid_chunk_ids or cid_int in valid_chunk_ids) and cid_int not in clean_chunk_ids:
+                            clean_chunk_ids.append(cid_int)
 
                 q_text = str(item.get("question_text") or "").strip()
                 # Ensure clean academic phrasing: remove accidental informal self-reference
@@ -851,7 +893,7 @@ class QuestionGeneratorService:
 
         is_hypothetical = bool(
             re.search(
-                r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|nếu tăng|nếu mở rộng|giả thiết)\b",
+                r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|khi có|khi lượng|khi số lượng|khi quy mô|nếu tăng|nếu mở rộng|giả thiết)\b",
                 q_lower,
             )
         )
@@ -1027,19 +1069,27 @@ class QuestionGeneratorService:
                         final_chunks.append(ranked_hits[1][0])
                     evidence_sim = best_sim
 
-                # Hard evidence floor: drop unsupported hallucinations
-                if evidence_sim < min_evidence_sim:
-                    logger.info(
-                        f"Dropped low-evidence question (sim={evidence_sim:.3f}): {q.question_text[:90]}"
-                    )
-                    continue
+                # Hard evidence floor: calibrate automatically between anisotropic neural embeddings (bge-m3)
+                # and zero-mean offline hashed embeddings (where unrelated chunks score < 0.25)
+                matched_text_tokens = self._question_content_tokens(
+                    " ".join(f"{c.section_title or ''} {c.text or ''}" for c in final_chunks)
+                )
+                shared_lex_count = len(q_tokens & matched_text_tokens) if q_tokens else 0
+                is_zero_mean_space = ranked_hits[-1][1] < 0.25
 
-                # Borderline band (0.53..0.60): require at least 1 shared content token with matched chunk
-                if evidence_sim < 0.60 and q_tokens:
-                    matched_text_tokens = self._question_content_tokens(
-                        " ".join(f"{c.section_title or ''} {c.text or ''}" for c in final_chunks)
-                    )
-                    if not (q_tokens & matched_text_tokens):
+                if is_zero_mean_space:
+                    if evidence_sim < 0.12 or shared_lex_count < 1:
+                        logger.info(
+                            f"Dropped offline low-evidence question (sim={evidence_sim:.3f}, lex={shared_lex_count}): {q.question_text[:90]}"
+                        )
+                        continue
+                else:
+                    if evidence_sim < min_evidence_sim:
+                        logger.info(
+                            f"Dropped low-evidence question (sim={evidence_sim:.3f}): {q.question_text[:90]}"
+                        )
+                        continue
+                    if evidence_sim < 0.60 and q_tokens and shared_lex_count == 0:
                         logger.info(
                             f"Dropped borderline question with zero lexical overlap (sim={evidence_sim:.3f}): {q.question_text[:90]}"
                         )
@@ -1220,6 +1270,379 @@ class QuestionGeneratorService:
                     q.question_text = rewritten
                     rep_idx += 1
 
+    _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+
+    def _has_substantive_formula_or_table_body(self, chunks: List[DocumentChunk]) -> bool:
+        """
+        Check whether matched chunks actually contain the underlying equation, variables,
+        or table data — rather than just a bare caption/numbering reference.
+        """
+        for c in chunks:
+            text = re.sub(r"\s+", " ", (c.text or "").strip())
+            # Strip figure/table/formula labels to measure real explanatory/mathematical content
+            stripped = re.sub(
+                r"\b(?:hình|bảng|sơ đồ|biểu đồ|công thức|phương trình)\s*(?:pl)?\(?\d+(?:\.\d+)*\)?[.:]?",
+                " ",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+            has_math_or_metrics = bool(
+                re.search(r"(?:=|∑|Σ|×|\bround\(|\d+\s*(?:%|ms|req/s|mẫu|người))", stripped, re.IGNORECASE)
+            )
+            word_count = len(re.findall(r"\w{2,}", stripped))
+            if (has_math_or_metrics and word_count >= 10) or word_count >= 22:
+                return True
+        return False
+
+    def _has_negation_contradiction(
+        self,
+        question_text: str,
+        chunks: List[DocumentChunk],
+    ) -> bool:
+        """
+        Detect questions that positively assume the student already performed something
+        that the thesis explicitly states was NOT done ('chưa được kiểm thử ở quy mô tải lớn').
+        """
+        q_lower = (question_text or "").lower()
+        if any(
+            w in q_lower
+            for w in ("chưa", "không", "thiếu", "hạn chế", "nếu", "giả sử", "giả định", "vì sao chưa", "tại sao chưa")
+        ):
+            return False
+        if "đã" not in q_lower:
+            return False
+
+        q_tokens = self._question_content_tokens(question_text)
+        if len(q_tokens) < 3:
+            return False
+
+        for c in chunks:
+            c_lower = (c.text or "").lower()
+            for match in re.finditer(
+                r"\bchưa\s+(?:được\s+|hỗ\s+trợ\s+|có\s+|thực\s+hiện\s+)?(.+?)(?=\s+(?:và|hoặc|nhưng|cũng\s+như)\s+chưa\b|[.,;:\n]|$)",
+                c_lower,
+            ):
+                neg_clause = match.group(1).strip()
+                if len(neg_clause) < 8:
+                    continue
+                neg_tokens = self._question_content_tokens(neg_clause[:80])
+                if len(neg_tokens) >= 3:
+                    inter = len(q_tokens & neg_tokens)
+                    if inter >= 3 and (inter / len(neg_tokens)) >= 0.70:
+                        return True
+        return False
+
+    def _detect_spoken_question_issues(
+        self,
+        question_text: str,
+        matched_chunks: List[DocumentChunk],
+        all_chunks: List[DocumentChunk],
+    ) -> Tuple[str, str]:
+        """
+        Audit a candidate question against the Spoken-Aloud Defense Standard:
+        A professor must be able to read the question aloud directly to the student without
+        looking up internal chunk IDs or opaque numbering, and in 2nd-person defense voice.
+        Returns ('ok' | 'rewrite' | 'drop', reason).
+        """
+        q_text = (question_text or "").strip()
+        if len(q_text) < 15:
+            return "drop", "too_short"
+
+        q_lower = q_text.lower()
+
+        # 1. Broken/dangling fragment (e.g. from naive prefix stripping: "đã chỉ ra kết quả...?")
+        if re.match(r"^(?:đã|đang|sẽ|vừa|cũng|và|nhưng|hoặc)\s+", q_lower):
+            return "drop", "dangling_fragment"
+
+        # 2. Negation contradiction with source document (unfixable false premise -> drop)
+        ref_pool = matched_chunks if matched_chunks else all_chunks
+        if self._has_negation_contradiction(q_text, ref_pool):
+            return "drop", "negation_contradiction"
+
+        # 3. Internal chunk / source alias / TOC section-number leak ("Từ chunk #603", "[S1]", "Nội dung chính của Mục 2")
+        if (
+            re.search(r"\bchunk\b", q_lower)
+            or re.search(r"#\s*\d+", q_text)
+            or re.search(r"\bS\d{1,2}\b", q_text)
+            or re.search(r"\b(?:từ|theo|trong|ở|tại)\s+(?:đoạn\s+trích|nguồn)\s*\w*\d*", q_lower)
+            or re.search(r"\b(?:mục|chương|phần)\s+\d+(?:\.\d+)*\b", q_lower)
+        ):
+            return "rewrite", "chunk_or_source_id_leak"
+
+        # 4. CJK character leakage in question text
+        if self._CJK_RE.search(q_text):
+            return "rewrite", "cjk_leak"
+
+        # 5. Blind equation / table / figure numbering ("Mô tả công thức (2.2) và công thức (2.3)")
+        if re.search(
+            r"\b(?:công\s+thức|biểu\s+thức|phương\s+trình|bảng|hình|sơ\s+đồ|biểu\s+đồ)\s*\(?\d+(?:\.\d+)+\)?",
+            q_lower,
+        ):
+            check_chunks = matched_chunks
+            if not check_chunks and all_chunks:
+                q_toks = self._question_content_tokens(q_text)
+                ranked = sorted(
+                    all_chunks,
+                    key=lambda c: len(q_toks & self._question_content_tokens(f"{c.section_title or ''} {c.text or ''}")),
+                    reverse=True,
+                )
+                check_chunks = ranked[:2]
+            if not self._has_substantive_formula_or_table_body(check_chunks):
+                return "drop", "blind_ref_without_substance"
+            return "rewrite", "blind_numbering_ref"
+
+        # 6. Third-person reading-comprehension framing ("tác giả đã khảo sát...")
+        if re.search(r"\btác\s+giả\b", q_lower):
+            return "rewrite", "third_person_author"
+
+        # 7. Rote textbook/slide recitation imperative ("Mô tả công nghệ và lợi ích của nó.")
+        if re.search(
+            r"(?:mô\s+tả|trình\s+bày|nêu)\s+(?:công\s+nghệ|công\s+thức|cơ\s+chế)?\s*và\s+(?:lợi\s+ích|cách\s+hoạt\s+động)\s+của\s+nó",
+            q_lower,
+        ):
+            return "rewrite", "rote_recitation"
+
+        return "ok", ""
+
+    def _call_ollama_rewrite_questions(
+        self,
+        project: ThesisProject,
+        items_to_rewrite: List[Tuple[int, GeneratedQuestionItem, List[DocumentChunk], str]],
+    ) -> Dict[int, Dict[str, str]]:
+        """
+        Ask local Ollama to rewrite flawed candidate questions from their actual source text
+        so they meet the spoken-aloud defense standard. Never uses naive regex truncation.
+        """
+        if not items_to_rewrite:
+            return {}
+
+        sys_prompt = (
+            "Bạn là Giảng viên Phản biện Đồ án Tốt nghiệp. Nhiệm vụ: Viết lại các câu hỏi bị lỗi diễn đạt "
+            "dựa trên ĐOẠN NGUỒN tương ứng sao cho giảng viên đọc thành tiếng trực tiếp cho sinh viên nghe thật tự nhiên.\n"
+            "QUY TẮC BẮT BUỘC:\n"
+            "1. TUYỆT ĐỐI KHÔNG viết chữ 'chunk', '#số', 'S1/S2', 'tác giả', hoặc số hiệu trơ trọi như 'công thức (2.2)', 'bảng 3.3'.\n"
+            "2. Hỏi trực tiếp sinh viên bằng ngôi 'bạn', kết thúc bằng dấu '?', 100% tiếng Việt (không dùng chữ Hán).\n"
+            "3. Chuyển từ hỏi kể lại văn bản sang hỏi bảo vệ đồ án (hỏi phát hiện nào ảnh hưởng đến thiết kế, yêu cầu nào dẫn tới quyết định chọn công cụ, lấy 1 ví dụ cụ thể để giải thích cơ chế, hoặc từ kết quả hiện có rút ra kết luận gì và cần đo thêm gì).\n"
+            "4. Trả về JSON duy nhất: {\"rewritten\": [{\"idx\": 0, \"question_text\": \"...\", \"expected_answer_outline\": \"- Ý 1...\\n- Ý 2...\"}]}"
+        )
+
+        blocks = [f"Đề tài: {project.title} ({project.topic or 'Đại học'})"]
+        for idx, q, src_chunks, reason in items_to_rewrite:
+            src_text = " | ".join(
+                re.sub(r"\s+", " ", (c.text or "").strip())[:380] for c in src_chunks[:2]
+            )
+            blocks.append(
+                f"\n[idx={idx} | Lỗi cần sửa: {reason}]\n"
+                f"- Câu gốc: {q.question_text}\n"
+                f"- Nội dung nguồn: {src_text or 'Không có đoạn nguồn riêng'}"
+            )
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": "\n".join(blocks)},
+            ],
+            "stream": False,
+            "options": {
+                "temperature": 0.4,
+                "repeat_penalty": 1.1,
+                "num_predict": 1200,
+            },
+        }
+
+        try:
+            with httpx.Client(timeout=min(45.0, self.timeout)) as client:
+                resp = client.post(f"{self.base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+                raw = resp.json().get("message", {}).get("content", "").strip()
+            parsed = self._extract_json(raw)
+            if not parsed or not isinstance(parsed.get("rewritten"), list):
+                return {}
+            out: Dict[int, Dict[str, str]] = {}
+            for entry in parsed["rewritten"]:
+                if isinstance(entry, dict) and str(entry.get("idx", "")).isdigit():
+                    out[int(entry["idx"])] = {
+                        "question_text": str(entry.get("question_text") or "").strip(),
+                        "expected_answer_outline": str(entry.get("expected_answer_outline") or "").strip(),
+                    }
+            return out
+        except Exception as err:
+            logger.info(f"Spoken-question LLM rewrite unavailable or failed: {err}")
+            return {}
+
+    def _audit_and_refine_spoken_questions(
+        self,
+        project: ThesisProject,
+        questions: List[GeneratedQuestionItem],
+        active_chunks: List[DocumentChunk],
+        allow_llm_rewrite: bool = True,
+    ) -> List[GeneratedQuestionItem]:
+        """
+        Unified spoken-aloud quality gate applied to both LLM-generated and fallback questions.
+        Cleans CJK artifacts in outlines, drops unfixable false-premise/empty-reference items,
+        attempts source-grounded LLM rewrite for salvageable phrasing flaws, and re-verifies.
+        """
+        if not questions:
+            return []
+
+        chunks_by_id = {c.id: c for c in active_chunks}
+        substantive_pool = self._get_substantive_chunks(active_chunks) or active_chunks
+
+        clean_list: List[Optional[GeneratedQuestionItem]] = [None] * len(questions)
+        to_rewrite: List[Tuple[int, GeneratedQuestionItem, List[DocumentChunk], str]] = []
+
+        for idx, q in enumerate(questions):
+            # Sanitize stray CJK characters in outline first
+            if q.expected_answer_outline and self._CJK_RE.search(q.expected_answer_outline):
+                stripped_outline = self._CJK_RE.sub("", q.expected_answer_outline)
+                stripped_outline = re.sub(r"[ \t]{2,}", " ", stripped_outline).strip()
+                matched_for_outline = [chunks_by_id[cid] for cid in q.source_chunk_ids if cid in chunks_by_id]
+                q.expected_answer_outline = self._extract_and_normalize_outline(
+                    item={"expected_answer_outline": stripped_outline if len(stripped_outline) >= 35 else ""},
+                    question_text=q.question_text,
+                    topic_competency=q.topic_competency,
+                    difficulty=q.difficulty,
+                    matched_chunks=matched_for_outline,
+                )
+
+            matched = [chunks_by_id[cid] for cid in q.source_chunk_ids if cid in chunks_by_id]
+            if not matched and substantive_pool:
+                q_toks = self._question_content_tokens(f"{q.question_text} {q.expected_answer_outline}")
+                if q_toks:
+                    best_c = max(
+                        substantive_pool,
+                        key=lambda c: len(q_toks & self._question_content_tokens(f"{c.section_title or ''} {c.text or ''}")),
+                    )
+                    matched = [best_c]
+
+            status, reason = self._detect_spoken_question_issues(
+                q.question_text, matched, substantive_pool
+            )
+            if status == "ok":
+                clean_list[idx] = q
+            elif status == "rewrite" and allow_llm_rewrite and matched:
+                to_rewrite.append((idx, q, matched, reason))
+            else:
+                logger.info(f"Blocked question failing spoken audit ({reason}): {q.question_text[:90]}")
+
+        if to_rewrite:
+            rewritten_map = self._call_ollama_rewrite_questions(project, to_rewrite)
+            for idx, orig_q, matched, orig_reason in to_rewrite:
+                rw = rewritten_map.get(idx)
+                if not rw or not rw.get("question_text"):
+                    logger.info(
+                        f"Dropped question after unsuccessful rewrite ({orig_reason}): {orig_q.question_text[:90]}"
+                    )
+                    continue
+
+                new_q_text = re.sub(r"\b[Mm]ình (?:cần|muốn)\b", "Cần", rw["question_text"].strip())
+                recheck_status, recheck_reason = self._detect_spoken_question_issues(
+                    new_q_text, matched, substantive_pool
+                )
+                if recheck_status != "ok":
+                    logger.info(
+                        f"Dropped rewritten question still failing audit ({recheck_reason}): {new_q_text[:90]}"
+                    )
+                    continue
+
+                orig_q.question_text = new_q_text
+                if rw.get("expected_answer_outline"):
+                    cleaned_rw_outline = self._CJK_RE.sub("", rw["expected_answer_outline"]).strip()
+                    orig_q.expected_answer_outline = self._extract_and_normalize_outline(
+                        item={"expected_answer_outline": cleaned_rw_outline},
+                        question_text=new_q_text,
+                        topic_competency=orig_q.topic_competency,
+                        difficulty=orig_q.difficulty,
+                        matched_chunks=matched,
+                    )
+                clean_list[idx] = orig_q
+
+        return [q for q in clean_list if q is not None]
+
+    def _classify_cognitive_difficulty(
+        self,
+        question_text: str,
+        outline_text: str,
+    ) -> QuestionDifficulty:
+        """
+        Determine question difficulty AFTER question + outline exist, based on what cognitive
+        work the student must actually perform to answer (applicable across all majors):
+        - HARD: Defend trade-offs, interpret limits of evidence/generalizability, analyze risks/edge cases, or reason through a hypothetical scenario.
+        - MEDIUM: Explain why a method/tool/design was chosen, connect findings to design decisions, or walk through how a mechanism handles a concrete case.
+        - EASY: Summarize problem context, objectives, scope boundaries, or recount/list features, results, or admitted limitations.
+        """
+        q_lower = (question_text or "").strip().lower()
+        o_lower = (outline_text or "").strip().lower()
+        combined = f"{q_lower} {o_lower}"
+
+        # 1. Strong HARD signals in the question itself (requires genuine critique / counterfactual / evidence limit)
+        hard_q_patterns = (
+            r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|khi quy mô|khi có|khi lượng|khi xảy ra|biến động bất lợi)\b",
+            r"kết luận\s+(?:được\s+gì|nào|đến\s+đâu)",
+            r"cần\s+(?:đo|kiểm\s+chứng|khảo\s+sát|thu\s+thập|thử\s+nghiệm)\s+(?:thêm\s+)?gì",
+            r"cần\s+thêm\s+(?:phép\s+đo|bằng\s+chứng|dữ\s+liệu)",
+            r"ảnh\s+hưởng\s+(?:như\s+)?thế\s+nào\s+đến\s+(?:kết\s+luận|độ\s+chính\s+xác|độ\s+tin\s+cậy|tính\s+khách\s+quan|khả\s+năng\s+khái\s+quát)",
+            r"\b(?:đánh\s+đổi|trade-?off|điểm\s+nghẽn|rủi\s+ro\s+(?:lớn\s+nhất|nghiêm\s+trọng|tiềm\s+ẩn)|rò\s+rỉ\s+dữ\s+liệu|sai\s+lệch)\b",
+        )
+        if any(re.search(pat, q_lower) for pat in hard_q_patterns):
+            return QuestionDifficulty.HARD
+
+        # Multi-part critique: asks both cause/mechanism AND failure/limitation/mitigation
+        has_why_or_how = bool(
+            re.search(r"\b(?:vì sao|tại sao|làm thế nào|bằng cách nào|cơ sở nào|căn cứ nào)\b", q_lower)
+        )
+        has_critique_tail = bool(
+            re.search(
+                r"\b(?:hạn chế|nhược điểm|rủi ro|khắc phục|dự phòng|chưa giải quyết triệt để|lộ trình nâng cấp)\b",
+                q_lower,
+            )
+        )
+        if has_why_or_how and has_critique_tail:
+            return QuestionDifficulty.HARD
+
+        # Also promote to HARD if question asks about impact/validity/stability AND outline explicitly requires trade-off/mitigation analysis
+        if re.search(r"\b(?:tính ổn định|độ nhạy|độ tin cậy|khắt khe và khách quan nhất)\b", q_lower) and any(
+            k in o_lower for k in ("kịch bản dự phòng", "hạn chế cốt lõi", "lộ trình phát triển", "phòng ngừa")
+        ):
+            return QuestionDifficulty.HARD
+
+        # 2. Pure recall / listing / summarizing patterns -> EASY (even if about testing, tech stack, or limitations!)
+        is_pure_recall_opener = bool(
+            re.search(
+                r"\b(?:tóm tắt mục tiêu|phạm vi .* giới hạn|bao gồm những nội dung|tập trung vào bài toán nào|"
+                r"sử dụng những công nghệ|tích hợp các module|chỉ ra những hạn chế nào|những hạn chế nào|"
+                r"đề cập đến hướng phát triển|đối tượng thụ hưởng)\b",
+                q_lower,
+            )
+        )
+        has_reasoning_demand = bool(
+            re.search(
+                r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thay vì|so sánh|khác biệt cốt lõi|"
+                r"ảnh hưởng nhiều nhất|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp)|"
+                r"giải thích cách|đảm bảo tính|kiểm chứng)\b",
+                q_lower,
+            )
+        )
+        if is_pure_recall_opener and not has_reasoning_demand:
+            return QuestionDifficulty.EASY
+
+        # 3. MEDIUM signals: rationale, comparison, mechanism walkthrough, applying to a case
+        medium_q_patterns = (
+            r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thúc đẩy|quyết định chọn)\b",
+            r"\b(?:so sánh|thay vì|khác biệt cốt lõi|ưu nhược điểm)\b",
+            r"\b(?:cơ chế|quy trình|luồng xử lý|vận hành|hoạt động như thế nào|tổ chức như thế nào|tuân thủ|đảm bảo|kiểm chứng|điều kiện tiên quyết)\b",
+            r"\b(?:ảnh hưởng nhiều nhất đến thiết kế|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp))\b",
+        )
+        if any(re.search(pat, q_lower) for pat in medium_q_patterns):
+            return QuestionDifficulty.MEDIUM
+
+        # Fallback: check outline complexity
+        if any(k in combined for k in ("so sánh", "đánh đổi", "cơ chế", "quy trình", "kiểm chứng")):
+            return QuestionDifficulty.MEDIUM
+
+        return QuestionDifficulty.EASY
+
     def _infer_topic_from_content(
         self,
         question_text: str,
@@ -1227,7 +1650,18 @@ class QuestionGeneratorService:
         difficulty: QuestionDifficulty,
     ) -> str:
         """Infer an accurate 2-5 word Vietnamese topic label from both question and answer outline."""
-        combined = f"{question_text or ''} {outline_text or ''}".lower()
+        q_lower = (question_text or "").lower()
+        combined = f"{q_lower} {(outline_text or '').lower()}"
+
+        # Multi-technology stack overview (e.g. React + FastAPI + PostgreSQL together) -> Architecture & Tech
+        tech_mentions = sum(
+            1
+            for t in ("react", "fastapi", "laravel", "celery", "vite", "tailwind", "docker", "nodejs", "python", "php")
+            if t in combined
+        )
+        if tech_mentions >= 2 and any(k in q_lower for k in ("công nghệ", "kiến trúc", "nền tảng", "stack")):
+            return "Kiến trúc & Công nghệ"
+
         keyword_map = [
             (("phạm vi", "ranh giới"), "Phạm vi nghiên cứu"),
             (("hạn chế", "điểm yếu", "chưa triển khai", "hướng phát triển", "nâng cấp", "cải tiến"), "Hạn chế & Hướng phát triển"),
@@ -1238,10 +1672,13 @@ class QuestionGeneratorService:
             (("postgresql", "mysql", "cơ sở dữ liệu", "csdl", "erd", "chuẩn hóa", "redis", "toàn vẹn dữ liệu"), "Thiết kế Cơ sở dữ liệu"),
             (("khảo sát", "mẫu", "số liệu", "chi nhánh", "thống kê", "thu thập dữ liệu", "người dùng mục tiêu"), "Khảo sát & Dữ liệu thực tế"),
             (("rủi ro", "ngoại lệ", "sự cố", "sai số", "biến động"), "Rủi ro & Xử lý ngoại lệ"),
-            (("quy trình", "luồng xử lý", "nghiệp vụ", "bóc tách", "phụ đề", "cơ chế xử lý"), "Quy trình & Cơ chế xử lý"),
-            (("kiến trúc", "mô hình", "mvc", "fastapi", "laravel", "react", "nền tảng", "module"), "Kiến trúc & Công nghệ"),
+            (("quy trình", "luồng xử lý", "nghiệp vụ", "bóc tách", "phụ đề", "asr", "nhận dạng giọng nói", "cơ chế xử lý"), "Quy trình & Cơ chế xử lý"),
+            (("kiến trúc", "mô hình", "mvc", "fastapi", "laravel", "react", "restful", "api", "nền tảng", "module"), "Kiến trúc & Công nghệ"),
             (("mục tiêu", "cấp thiết", "bối cảnh", "lý do chọn", "hiện trạng"), "Bối cảnh & Mục tiêu"),
         ]
+        for keys, label in keyword_map:
+            if any(k in q_lower for k in keys):
+                return label
         for keys, label in keyword_map:
             if any(k in combined for k in keys):
                 return label
@@ -1255,9 +1692,9 @@ class QuestionGeneratorService:
     def _review_topic_competencies(self, questions: List[GeneratedQuestionItem]) -> None:
         """
         Review topic_competency after question + outline generation.
-        Corrects placeholder labels or copy-pasted example labels (e.g. 'Phạm vi nghiên cứu'
-        repeated on unrelated questions) while legitimately allowing multiple questions to
-        share the same topic when their actual content belongs to that topic.
+        Corrects placeholder labels, copy-pasted example labels, or labels that blatantly
+        contradict the actual content of the question (e.g. 'Kiểm thử và bảo trì' on a
+        future-work question), while allowing multiple questions to share an accurate topic.
         """
         if not questions:
             return
@@ -1267,7 +1704,6 @@ class QuestionGeneratorService:
             key = (q.topic_competency or "").strip().lower()
             label_counts[key] = label_counts.get(key, 0) + 1
 
-        # Detect copy-paste syndrome where one label dominates >= 4 questions and >= 45% of the set
         dominant_copy_labels = {
             lbl
             for lbl, cnt in label_counts.items()
@@ -1281,12 +1717,28 @@ class QuestionGeneratorService:
                 q.question_text, q.expected_answer_outline, q.difficulty
             )
 
-            # Fix if copy-pasted across unrelated questions, or placeholder, or blatantly mismatched
-            if cur_lower in dominant_copy_labels:
+            # Check whether the current label shares at least one root concept with inferred or question text
+            cur_tokens = self._question_content_tokens(cur_label)
+            q_and_inf_tokens = self._question_content_tokens(
+                f"{q.question_text} {q.expected_answer_outline} {inferred}"
+            )
+            is_blatant_mismatch = bool(cur_tokens) and not (cur_tokens & q_and_inf_tokens)
+
+            # Also catch meta-pedagogical rubric instructions leaked into topic_competency
+            has_meta_rubric_leak = bool(
+                re.search(
+                    r"(?:giải thích|làm rõ|chọn công cụ|xử lý giả định|giới hạn bằng chứng|lựa chọn giải pháp xử lý|kết quả đo/mẫu)",
+                    cur_lower,
+                )
+            )
+
+            if cur_lower in dominant_copy_labels or has_meta_rubric_leak:
+                q.topic_competency = inferred
+            elif is_blatant_mismatch and inferred not in ("Tổng quan đề tài", "Nội dung chuyên môn", "Phản biện & Đánh giá sâu"):
                 q.topic_competency = inferred
             elif cur_lower == "phạm vi nghiên cứu" and inferred != "Phạm vi nghiên cứu":
                 q.topic_competency = inferred
-            elif len(cur_label) < 3 or len(cur_label) > 60:
+            elif len(cur_label) < 3 or len(cur_label) > 45:
                 q.topic_competency = inferred
 
     def _finalize_verified_questions(
@@ -1296,17 +1748,19 @@ class QuestionGeneratorService:
         target_count: int = 12,
     ) -> List[GeneratedQuestionItem]:
         """
-        Trim excess verified questions while preserving balanced Easy -> Medium -> Hard tiers,
-        diversify repeated openers, review topic labels using full question+outline context,
-        and sort monotonically by difficulty.
+        Assign true cognitive difficulty from question + outline, trim excess if over target,
+        diversify repeated openers, review topic labels, and sort monotonically Easy -> Medium -> Hard.
         """
         buckets: Dict[QuestionDifficulty, List[Tuple[GeneratedQuestionItem, float]]] = {
             QuestionDifficulty.EASY: [],
             QuestionDifficulty.MEDIUM: [],
             QuestionDifficulty.HARD: [],
         }
-        for pair in scored_questions:
-            buckets[pair[0].difficulty].append(pair)
+        for q, score in scored_questions:
+            q.difficulty = self._classify_cognitive_difficulty(
+                q.question_text, q.expected_answer_outline
+            )
+            buckets[q.difficulty].append((q, score))
 
         # Keep strongest grounded questions at the front of each bucket so trimming drops weakest first
         for tier in buckets:
