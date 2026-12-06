@@ -79,10 +79,14 @@ class QuestionGeneratorService:
 
         # 3. Select representative chunks spanning the whole document and compute realistic target
         substantive_chunks = self._get_substantive_chunks(active_chunks)
+        is_full_thesis = len(substantive_chunks) >= 12 and target_count >= 12
         effective_target = min(target_count, max(4, len(substantive_chunks)))
+        # Allow 12-15 questions on a full thesis (over-requesting slightly in Round 1 to absorb quality filtering)
+        round1_target = min(15, max(effective_target + 2, 14)) if is_full_thesis else effective_target
+        max_final_count = min(15, max(effective_target, 14)) if is_full_thesis else effective_target
         sample_chunks = self._select_representative_chunks(
             active_chunks,
-            max_chunks=min(14, max(effective_target, 12)),
+            max_chunks=min(15, max(round1_target, 12)),
         )
 
         # 4. Round 1: Generate questions grounded in representative chunks
@@ -92,7 +96,7 @@ class QuestionGeneratorService:
                 project=project,
                 profile_data=profile_data,
                 chunks=sample_chunks,
-                target_count=effective_target,
+                target_count=round1_target,
             )
         except Exception as e:
             logger.warning(f"Ollama question generation encountered error: {e}.")
@@ -112,12 +116,20 @@ class QuestionGeneratorService:
         )
         deduped_scored = self._deduplicate_by_answer_equivalence(verified_scored)
 
-        # 6. Targeted top-up (max 1 extra LLM call) from uncovered thesis sections if short of target on a full thesis
-        topup_threshold = max(6, round(effective_target * 0.67))
-        if (
-            0 < len(deduped_scored) < topup_threshold
+        # 6. Targeted top-up (max 1 extra LLM call) if short of 12+ questions OR lacking HARD questions on a full thesis
+        for q_item, _ in deduped_scored:
+            q_item.difficulty = self._classify_cognitive_difficulty(
+                q_item.question_text, q_item.expected_answer_outline
+            )
+        hard_now = sum(1 for q_item, _ in deduped_scored if q_item.difficulty == QuestionDifficulty.HARD)
+        min_hard_goal = max(2, round(effective_target * 0.25)) if is_full_thesis else 1
+        topup_count_goal = effective_target if is_full_thesis else max(6, round(effective_target * 0.67))
+        needs_topup = (
+            0 < len(deduped_scored)
             and len(substantive_chunks) >= effective_target
-        ):
+            and (len(deduped_scored) < topup_count_goal or (is_full_thesis and hard_now < min_hard_goal))
+        )
+        if needs_topup:
             covered_chunk_ids = {
                 cid for q, _ in deduped_scored for cid in q.source_chunk_ids
             }
@@ -126,13 +138,19 @@ class QuestionGeneratorService:
                 for c in active_chunks
                 if c.id in covered_chunk_ids and c.page_number is not None
             }
-            needed = effective_target - len(deduped_scored)
+            count_deficit = max(0, max_final_count - len(deduped_scored))
+            hard_deficit = max(0, (min_hard_goal + 1) - hard_now) if is_full_thesis else 0
+            needed = max(3, min(8, max(count_deficit, hard_deficit + 1)))
             uncovered_chunks = self._select_uncovered_chunks(
                 substantive_chunks=substantive_chunks,
                 covered_chunk_ids=covered_chunk_ids,
                 covered_pages=covered_pages,
-                max_chunks=min(8, needed + 3),
+                max_chunks=min(9, needed + 3),
             )
+            if len(uncovered_chunks) < 2 and len(substantive_chunks) >= 4:
+                uncovered_chunks = [
+                    c for c in substantive_chunks if c.id not in covered_chunk_ids
+                ][: min(8, needed + 2)] or sample_chunks[-min(6, len(sample_chunks)) :]
             if len(uncovered_chunks) >= 2:
                 try:
                     extra_raw = self._call_ollama_generate_questions(
@@ -161,7 +179,7 @@ class QuestionGeneratorService:
                 except Exception as topup_err:
                     logger.warning(f"Uncovered-section top-up skipped due to error: {topup_err}")
 
-        # 7. Keep ALL verified LLM questions (even if < 6 on a short deck); use heuristic ONLY if 0 valid
+        # 7. Keep ALL verified LLM questions (12-15 on full thesis); use chunk-grounded heuristic ONLY if 0 valid
         if not deduped_scored:
             logger.info(
                 f"No verified LLM questions available for project #{project_id}; falling back to heuristic generator."
@@ -192,7 +210,7 @@ class QuestionGeneratorService:
             questions = self._finalize_verified_questions(
                 scored_questions=deduped_scored,
                 active_chunks=active_chunks,
-                target_count=effective_target,
+                target_count=max_final_count,
             )
 
         # 8. Re-index orders contiguously and compile statistics
@@ -452,7 +470,7 @@ class QuestionGeneratorService:
             "     + Về giả định/đánh đổi: 'Nếu [điều kiện biên/quy mô thay đổi], khâu nào chịu ảnh hưởng đầu tiên và bạn ưu tiên đánh đổi yếu tố nào?'\n"
             "2. TIÊU CHUẨN ĐỌC THÀNH TIẾNG (CỰC KỲ QUAN TRỌNG):\n"
             "   - Giảng viên đọc thẳng câu hỏi cho sinh viên nghe mà không cần mở tài liệu tra số hiệu.\n"
-            "   - TUYỆT ĐỐI CẤM viết mã nguồn ('S1', 'S2', 'chunk', '#123', 'đoạn trích'), cấm hỏi theo vị trí mục lục ('Mục 2 nói gì', 'Chương 1 trình bày gì'), cấm gọi số hiệu trơ trọi ('công thức 2.2', 'bảng 3.3', 'hình 2.1') mà không nêu nội dung của nó, và TUYỆT ĐỐI CẤM hỏi ngôi thứ ba ('tác giả đã...').\n"
+            "   - TUYỆT ĐỐI CẤM viết mã nguồn ('S1', 'S2', 'chunk', '#123', 'đoạn trích'), cấm lấy tên mục làm chủ ngữ ('Mục Lý do chọn đề tài đã...', 'Mục 2 nói gì', 'Chương 1 trình bày gì'), cấm gọi số hiệu trơ trọi ('công thức 2.2', 'công thức tính điểm (2.2)', 'bảng 3.3', 'hình 2.1') mà không nêu nội dung của nó, và TUYỆT ĐỐI CẤM hỏi ngôi thứ ba ('tác giả đã...').\n"
             "   - Luôn hỏi trực tiếp sinh viên bằng ngôi 'bạn', 100% tiếng Việt tự nhiên (tuyệt đối không dùng chữ Hán).\n"
             "3. KHÔNG BỊA TIỀN ĐỀ & KHÔNG LẶP ĐÁP ÁN:\n"
             "   - Chỉ dựa trên việc sinh viên thực sự đã làm trong các đoạn nguồn; nếu hỏi mở rộng vượt phạm vi đã làm, bắt buộc mở đầu bằng giả định ('Nếu...', 'Giả sử...').\n"
@@ -507,49 +525,75 @@ class QuestionGeneratorService:
             alias_to_chunk[alias] = c
             valid_chunk_ids.add(c.id)
             preview = re.sub(r"\s+", " ", (c.text or "").strip())[:360]
+            sec_clean = re.sub(r"^\s*(?:chương|mục|phần)\s*\d+(?:\.\d+)*[:.\s-]*", "", (c.section_title or "").strip(), flags=re.IGNORECASE).strip()
+            sec_prefix = f"({sec_clean}) " if sec_clean and sec_clean.lower() not in preview.lower()[:80] else ""
             context_parts.append(
-                f"- [{alias} | Trang {c.page_number} | Mục: {c.section_title}]: {preview}"
+                f"- [{alias} | Trang {c.page_number}]: {sec_prefix}{preview}"
             )
 
         if existing_questions:
+            cur_easy = sum(1 for eq in existing_questions if eq.difficulty == QuestionDifficulty.EASY)
+            cur_med = sum(1 for eq in existing_questions if eq.difficulty == QuestionDifficulty.MEDIUM)
+            cur_hard = sum(1 for eq in existing_questions if eq.difficulty == QuestionDifficulty.HARD)
+            want_hard = max(1, min(target_count, max(3 - cur_hard, round(target_count * 0.45))))
+            want_easy = max(0, min(target_count - want_hard, 3 - cur_easy))
+            want_med = max(0, target_count - want_hard - want_easy)
+            tier_req = (
+                f"Ưu tiên bổ sung khoảng {want_hard} câu 'hard' (hỏi về giới hạn bằng chứng thực nghiệm, kịch bản giả định 'Nếu...', đánh đổi kỹ thuật/nghiệp vụ hoặc xử lý rủi ro/ngoại lệ), "
+                f"{want_med} câu 'medium' và {want_easy} câu 'easy'. "
+            )
             user_content = (
                 f"{chr(10).join(context_parts)}\n\n"
-                f"Hãy đặt thêm tối đa {target_count} câu hỏi vấn đáp MỚI trực tiếp cho sinh viên ('bạn') từ các đoạn nội dung trên, "
-                f"KHÔNG trùng đáp án với các câu đã hỏi, KHÔNG nhắc mã S1/S2 hay số hiệu công thức/bảng trơ trọi trong 'question_text', điền đủ 'expected_answer_outline' và 'source_refs' dưới dạng JSON hợp lệ."
+                f"Hãy đặt thêm đúng {target_count} câu hỏi vấn đáp MỚI trực tiếp cho sinh viên ('bạn') từ các đoạn nội dung trên. "
+                f"{tier_req}"
+                f"KHÔNG trùng đáp án với các câu đã hỏi, KHÔNG lấy tên mục làm chủ ngữ ('Mục ... đã'), KHÔNG nhắc mã S1/S2 hay số hiệu công thức/bảng trơ trọi trong 'question_text', điền đủ 'expected_answer_outline' và 'source_refs' dưới dạng JSON hợp lệ."
             )
         else:
             user_content = (
                 f"{chr(10).join(context_parts)}\n\n"
-                f"Hãy đặt tối đa {target_count} câu hỏi vấn đáp bảo vệ trực tiếp cho sinh viên ('bạn') trải đều các đoạn nội dung từ đầu đến cuối "
-                f"(khoảng {easy_target} câu 'easy', {medium_target} câu 'medium', {hard_target} câu 'hard'). "
-                f"Câu hỏi phải tự nhiên khi đọc thành tiếng (tuyệt đối không viết mã S1/S2, chữ 'chunk', chữ 'tác giả' hay số hiệu công thức/bảng trơ trọi vào 'question_text'), "
+                f"Hãy đặt đủ {target_count} câu hỏi vấn đáp bảo vệ trực tiếp cho sinh viên ('bạn') trải đều các đoạn nội dung từ đầu đến cuối "
+                f"(bắt buộc phân bổ đủ khoảng {easy_target} câu 'easy', {medium_target} câu 'medium', và ít nhất {hard_target} câu 'hard' phản biện sâu về giới hạn kết quả đo/mẫu, đánh đổi thiết kế hoặc tình huống giả định 'Nếu...'). "
+                f"Câu hỏi phải tự nhiên khi đọc thành tiếng (tuyệt đối không viết mã S1/S2, chữ 'chunk', chữ 'tác giả', 'Mục ... đã', hay số hiệu công thức/bảng như '(2.2)' vào 'question_text'), "
                 f"điền đầy đủ 'expected_answer_outline' (2-3 gạch đầu dòng) và 'source_refs' dưới dạng JSON hợp lệ."
             )
 
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            "stream": False,
-            "options": {
-                "temperature": 0.65,
-                "repeat_penalty": 1.1,
-                "num_predict": 1600 if existing_questions else 2800,
-            },
-        }
+        parsed_data: Optional[Dict[str, Any]] = None
+        raw_content = ""
+        for attempt in range(2):
+            payload: Dict[str, Any] = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                "format": "json",
+                "stream": False,
+                "options": {
+                    "temperature": 0.6 if attempt == 0 else 0.45,
+                    "repeat_penalty": 1.1,
+                    "num_predict": 2200 if existing_questions else 3600,
+                },
+            }
+            try:
+                with httpx.Client(timeout=self.timeout) as client:
+                    resp = client.post(f"{self.base_url}/api/chat", json=payload)
+                    resp.raise_for_status()
+                    res_json = resp.json()
+                    raw_content = res_json.get("message", {}).get("content", "").strip()
+                parsed_data = self._extract_json(raw_content)
+                if parsed_data and isinstance(parsed_data.get("questions"), list) and len(parsed_data["questions"]) > 0:
+                    break
+                logger.warning(
+                    f"Ollama question JSON invalid/empty on attempt {attempt + 1}/2. Raw snippet: {raw_content[:180]}"
+                )
+            except Exception as req_err:
+                if attempt == 0:
+                    logger.warning(f"Ollama question request failed on attempt 1/2 ({req_err}); retrying once...")
+                else:
+                    raise
 
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(f"{self.base_url}/api/chat", json=payload)
-            resp.raise_for_status()
-            res_json = resp.json()
-            raw_content = res_json.get("message", {}).get("content", "").strip()
-
-        # Parse JSON from content
-        parsed_data = self._extract_json(raw_content)
         if not parsed_data or "questions" not in parsed_data:
-            logger.warning(f"LLM did not return 'questions' key. Raw output: {raw_content[:200]}")
+            logger.warning(f"LLM did not return 'questions' key after retries. Raw output: {raw_content[:200]}")
             return []
 
         raw_questions = parsed_data.get("questions", [])
@@ -635,7 +679,14 @@ class QuestionGeneratorService:
             not cleaned
             or len(cleaned) < 3
             or len(cleaned) > 60
-            or bool(re.search(r"topic[_\s-]*competency|chủ đề\s*\d+|nhãn chủ đề|<[^>]+>|^\d+$", cleaned, re.IGNORECASE))
+            or bool(
+                re.search(
+                    r"topic[_\s-]*competency|chủ đề\s*\d+|nhãn chủ đề|<[^>]+>|^\d+$|"
+                    r"^(?:nâng cao|rèn luyện|củng cố|kiểm tra)\s+(?:kiến thức|hiểu biết|kỹ năng)",
+                    cleaned,
+                    re.IGNORECASE,
+                )
+            )
         )
         if not is_placeholder:
             return cleaned
@@ -923,8 +974,20 @@ class QuestionGeneratorService:
         if not is_hypothetical:
             allowed_generic = {
                 "ai", "it", "ui", "ux", "db", "qa", "kpi", "web", "app", "url", "http", "https",
-                "pdf", "docx", "pptx", "json", "html", "css", "ram", "cpu", "gpu", "os",
-                "csdl", "cntt", "nckh", "sv", "gv", "vn", "tp", "uc", "erd",
+                "pdf", "docx", "pptx", "json", "html", "css", "ram", "cpu", "gpu", "os", "api",
+                "csdl", "cntt", "nckh", "sv", "gv", "vn", "tp", "uc", "erd", "mvc", "mvvm",
+                "orm", "crud", "rest", "restful", "jwt", "cors", "csrf", "xss", "sql", "nosql",
+                "oop", "solid", "agile", "scrum", "sdk", "cli", "ide", "ssl", "tls", "dns",
+                "backend", "frontend", "fullstack", "client", "server", "database", "framework",
+                "library", "module", "modules", "service", "services", "system", "token", "session",
+                "cookie", "cache", "caching", "user", "users", "admin", "model", "models", "data",
+                "dataset", "schema", "table", "query", "index", "queue", "worker", "async",
+                "webhook", "endpoint", "router", "controller", "middleware", "component",
+                "interface", "script", "pipeline", "cloud", "online", "offline", "website",
+                "webapp", "mobile", "desktop", "browser", "video", "audio", "media", "file",
+                "upload", "download", "login", "logout", "realtime", "dashboard", "report",
+                "testing", "unit", "integration", "deploy", "deployment", "hosting", "domain",
+                "socket", "thread", "process", "request", "response", "header", "payload",
             }
             entity_candidates: Set[str] = set()
             # Acronyms & hyphenated model/method names (e.g. CEFR, SM-2, RESTful, FastAPI, PostgreSQL)
@@ -1359,13 +1422,18 @@ class QuestionGeneratorService:
         if self._has_negation_contradiction(q_text, ref_pool):
             return "drop", "negation_contradiction"
 
-        # 3. Internal chunk / source alias / TOC section-number leak ("Từ chunk #603", "[S1]", "Nội dung chính của Mục 2")
+        # 3. Internal chunk / source alias / TOC section-number or section-personification leak
+        # ("Từ chunk #603", "[S1]", "Nội dung chính của Mục 2", "Mục Lý do chọn đề tài đã nêu...")
         if (
             re.search(r"\bchunk\b", q_lower)
             or re.search(r"#\s*\d+", q_text)
             or re.search(r"\bS\d{1,2}\b", q_text)
             or re.search(r"\b(?:từ|theo|trong|ở|tại)\s+(?:đoạn\s+trích|nguồn)\s*\w*\d*", q_lower)
             or re.search(r"\b(?:mục|chương|phần)\s+\d+(?:\.\d+)*\b", q_lower)
+            or re.match(
+                r"^\s*(?:trong\s+|ở\s+|theo\s+)?(?:mục|chương|phần|tiểu\s+mục)\s+.{2,55}?\s+(?:đã|nêu|trình\s+bày|giới\s+thiệu|đề\s+cập|mô\s+tả|chỉ\s+ra|giới\s+hạn)\b",
+                q_lower,
+            )
         ):
             return "rewrite", "chunk_or_source_id_leak"
 
@@ -1373,9 +1441,10 @@ class QuestionGeneratorService:
         if self._CJK_RE.search(q_text):
             return "rewrite", "cjk_leak"
 
-        # 5. Blind equation / table / figure numbering ("Mô tả công thức (2.2) và công thức (2.3)")
+        # 5. Blind equation / table / figure numbering ("Mô tả công thức (2.2)", "công thức tính điểm (2.2) và (2.3)")
         if re.search(
-            r"\b(?:công\s+thức|biểu\s+thức|phương\s+trình|bảng|hình|sơ\s+đồ|biểu\s+đồ)\s*\(?\d+(?:\.\d+)+\)?",
+            r"\b(?:công\s+thức|biểu\s+thức|phương\s+trình|bảng|hình|sơ\s+đồ|biểu\s+đồ)(?:\s+[^\d?.!,;:()]{1,30})?\s*\(\d+(?:\.\d+)+\)"
+            r"|\b(?:công\s+thức|biểu\s+thức|phương\s+trình|bảng|hình|sơ\s+đồ|biểu\s+đồ)\s+\d+(?:\.\d+)+",
             q_lower,
         ):
             check_chunks = matched_chunks
@@ -1576,34 +1645,38 @@ class QuestionGeneratorService:
         o_lower = (outline_text or "").strip().lower()
         combined = f"{q_lower} {o_lower}"
 
-        # 1. Strong HARD signals in the question itself (requires genuine critique / counterfactual / evidence limit)
+        # 1. Strong HARD signals in the question itself (requires genuine critique / counterfactual / evidence limit / edge cases)
         hard_q_patterns = (
             r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|khi quy mô|khi có|khi lượng|khi xảy ra|biến động bất lợi)\b",
-            r"kết luận\s+(?:được\s+gì|nào|đến\s+đâu)",
-            r"cần\s+(?:đo|kiểm\s+chứng|khảo\s+sát|thu\s+thập|thử\s+nghiệm)\s+(?:thêm\s+)?gì",
-            r"cần\s+thêm\s+(?:phép\s+đo|bằng\s+chứng|dữ\s+liệu)",
-            r"ảnh\s+hưởng\s+(?:như\s+)?thế\s+nào\s+đến\s+(?:kết\s+luận|độ\s+chính\s+xác|độ\s+tin\s+cậy|tính\s+khách\s+quan|khả\s+năng\s+khái\s+quát)",
-            r"\b(?:đánh\s+đổi|trade-?off|điểm\s+nghẽn|rủi\s+ro\s+(?:lớn\s+nhất|nghiêm\s+trọng|tiềm\s+ẩn)|rò\s+rỉ\s+dữ\s+liệu|sai\s+lệch)\b",
+            r"kết luận\s+(?:được\s+gì|nào|đến\s+đâu|chắc\s+chắn)",
+            r"cần\s+(?:đo|kiểm\s+chứng|khảo\s+sát|thu\s+thập|thử\s+nghiệm|đo\s+kiểm)\s+(?:thêm\s+)?gì",
+            r"(?:cần\s+thêm|vẫn\s+cần)\s+(?:phép\s+đo|bằng\s+chứng|dữ\s+liệu|đo\s+kiểm)",
+            r"ảnh\s+hưởng\s+(?:như\s+)?thế\s+nào\s+đến\s+(?:kết\s+luận|độ\s+chính\s+xác|độ\s+tin\s+cậy|tính\s+khách\s+quan|khả\s+năng\s+khái\s+quát|tính\s+ổn\s+định)",
+            r"\b(?:đánh\s+đổi|trade-?off|điểm\s+nghẽn|rủi\s+ro\s+(?:lớn\s+nhất|nghiêm\s+trọng|tiềm\s+ẩn|kỹ\s+thuật)|rò\s+rỉ\s+dữ\s+liệu|sai\s+lệch|xung\s+đột\s+dữ\s+liệu|lỗ\s+hổng)\b",
+            r"\b(?:xử\s+lý\s+ngoại\s+lệ|tình\s+huống\s+ngoại\s+lệ|edge\s*cases?|quá\s+tải|chịu\s+tải|khả\s+năng\s+mở\s+rộng|mất\s+kết\s+nối|gặp\s+sự\s+cố)\b",
         )
         if any(re.search(pat, q_lower) for pat in hard_q_patterns):
             return QuestionDifficulty.HARD
 
-        # Multi-part critique: asks both cause/mechanism AND failure/limitation/mitigation
+        # Multi-part critique: asks both cause/mechanism/difficulty AND failure/limitation/mitigation/trade-off
         has_why_or_how = bool(
-            re.search(r"\b(?:vì sao|tại sao|làm thế nào|bằng cách nào|cơ sở nào|căn cứ nào)\b", q_lower)
-        )
-        has_critique_tail = bool(
             re.search(
-                r"\b(?:hạn chế|nhược điểm|rủi ro|khắc phục|dự phòng|chưa giải quyết triệt để|lộ trình nâng cấp)\b",
+                r"\b(?:vì sao|tại sao|làm thế nào|bằng cách nào|cơ sở nào|căn cứ nào|như thế nào|nguyên nhân)\b",
                 q_lower,
             )
         )
-        if has_why_or_how and has_critique_tail:
+        has_critique_tail = bool(
+            re.search(
+                r"\b(?:hạn chế|nhược điểm|rủi ro|khắc phục|dự phòng|chưa giải quyết triệt để|lộ trình nâng cấp|sự cố|thất bại|giới hạn của)\b",
+                q_lower,
+            )
+        )
+        if has_why_or_how and has_critique_tail and not re.search(r"\bnhững\s+hạn\s+chế\s+nào\b", q_lower):
             return QuestionDifficulty.HARD
 
         # Also promote to HARD if question asks about impact/validity/stability AND outline explicitly requires trade-off/mitigation analysis
-        if re.search(r"\b(?:tính ổn định|độ nhạy|độ tin cậy|khắt khe và khách quan nhất)\b", q_lower) and any(
-            k in o_lower for k in ("kịch bản dự phòng", "hạn chế cốt lõi", "lộ trình phát triển", "phòng ngừa")
+        if re.search(r"\b(?:tính ổn định|độ nhạy|độ tin cậy|khắt khe và khách quan nhất|hiệu năng|bảo mật)\b", q_lower) and any(
+            k in o_lower for k in ("kịch bản dự phòng", "hạn chế cốt lõi", "lộ trình phát triển", "phòng ngừa", "điểm nghẽn", "đánh đổi")
         ):
             return QuestionDifficulty.HARD
 
@@ -1619,20 +1692,21 @@ class QuestionGeneratorService:
         has_reasoning_demand = bool(
             re.search(
                 r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thay vì|so sánh|khác biệt cốt lõi|"
-                r"ảnh hưởng nhiều nhất|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp)|"
-                r"giải thích cách|đảm bảo tính|kiểm chứng)\b",
+                r"ảnh hưởng nhiều nhất|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp)|đưa ra (?:một )?ví dụ|"
+                r"tối ưu|cải thiện|khắc phục|giải thích cách|đảm bảo tính|kiểm chứng)\b",
                 q_lower,
             )
         )
         if is_pure_recall_opener and not has_reasoning_demand:
             return QuestionDifficulty.EASY
 
-        # 3. MEDIUM signals: rationale, comparison, mechanism walkthrough, applying to a case
+        # 3. MEDIUM signals: rationale, optimization, comparison, mechanism walkthrough, applying to a concrete case
         medium_q_patterns = (
-            r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thúc đẩy|quyết định chọn)\b",
+            r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thúc đẩy|quyết định chọn|quyết định sử dụng|lựa chọn)\b",
             r"\b(?:so sánh|thay vì|khác biệt cốt lõi|ưu nhược điểm)\b",
-            r"\b(?:cơ chế|quy trình|luồng xử lý|vận hành|hoạt động như thế nào|tổ chức như thế nào|tuân thủ|đảm bảo|kiểm chứng|điều kiện tiên quyết)\b",
-            r"\b(?:ảnh hưởng nhiều nhất đến thiết kế|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp))\b",
+            r"\b(?:cơ chế|quy trình|luồng xử lý|vận hành|hoạt động như thế nào|tổ chức như thế nào|xử lý .* như thế nào|áp dụng .* như thế nào|triển khai .* như thế nào|sử dụng .* như thế nào)\b",
+            r"\b(?:tối ưu|cải thiện|khắc phục|giải quyết|phân tích|đánh giá|tuân thủ|đảm bảo|kiểm chứng|điều kiện tiên quyết)\b",
+            r"\b(?:ảnh hưởng (?:nhiều nhất|thế nào|ra sao)|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp)|đưa ra (?:một )?ví dụ|minh họa)\b",
         )
         if any(re.search(pat, q_lower) for pat in medium_q_patterns):
             return QuestionDifficulty.MEDIUM
@@ -1672,8 +1746,8 @@ class QuestionGeneratorService:
             (("postgresql", "mysql", "cơ sở dữ liệu", "csdl", "erd", "chuẩn hóa", "redis", "toàn vẹn dữ liệu"), "Thiết kế Cơ sở dữ liệu"),
             (("khảo sát", "mẫu", "số liệu", "chi nhánh", "thống kê", "thu thập dữ liệu", "người dùng mục tiêu"), "Khảo sát & Dữ liệu thực tế"),
             (("rủi ro", "ngoại lệ", "sự cố", "sai số", "biến động"), "Rủi ro & Xử lý ngoại lệ"),
-            (("quy trình", "luồng xử lý", "nghiệp vụ", "bóc tách", "phụ đề", "asr", "nhận dạng giọng nói", "cơ chế xử lý"), "Quy trình & Cơ chế xử lý"),
-            (("kiến trúc", "mô hình", "mvc", "fastapi", "laravel", "react", "restful", "api", "nền tảng", "module"), "Kiến trúc & Công nghệ"),
+            (("quy trình", "luồng xử lý", "nghiệp vụ", "bóc tách", "phụ đề", "asr", "nhận dạng giọng nói", "cơ chế xử lý", "celery", "tác vụ nền", "bất đồng bộ"), "Quy trình & Cơ chế xử lý"),
+            (("kiến trúc", "mô hình", "mvc", "fastapi", "laravel", "react", "restful", "api", "nền tảng", "module", "ứng dụng web", "triển khai"), "Kiến trúc & Công nghệ"),
             (("mục tiêu", "cấp thiết", "bối cảnh", "lý do chọn", "hiện trạng"), "Bối cảnh & Mục tiêu"),
         ]
         for keys, label in keyword_map:
@@ -1717,17 +1791,19 @@ class QuestionGeneratorService:
                 q.question_text, q.expected_answer_outline, q.difficulty
             )
 
-            # Check whether the current label shares at least one root concept with inferred or question text
+            # Check whether the current label shares at least one root concept with the QUESTION or INFERRED topic
+            # (never include expected_answer_outline here, otherwise generic words like 'ưu điểm' mask wrong labels like 'Công thức tính điểm'!)
             cur_tokens = self._question_content_tokens(cur_label)
             q_and_inf_tokens = self._question_content_tokens(
-                f"{q.question_text} {q.expected_answer_outline} {inferred}"
+                f"{q.question_text} {inferred}"
             )
             is_blatant_mismatch = bool(cur_tokens) and not (cur_tokens & q_and_inf_tokens)
 
-            # Also catch meta-pedagogical rubric instructions leaked into topic_competency
+            # Also catch meta-pedagogical rubric instructions leaked into topic_competency ("Nâng cao kiến thức về...")
             has_meta_rubric_leak = bool(
                 re.search(
-                    r"(?:giải thích|làm rõ|chọn công cụ|xử lý giả định|giới hạn bằng chứng|lựa chọn giải pháp xử lý|kết quả đo/mẫu)",
+                    r"(?:giải thích|làm rõ|chọn công cụ|xử lý giả định|giới hạn bằng chứng|lựa chọn giải pháp xử lý|kết quả đo/mẫu|"
+                    r"nâng cao kiến thức|rèn luyện kỹ năng|củng cố kiến thức|kiến thức về|hiểu biết về)",
                     cur_lower,
                 )
             )
@@ -1911,21 +1987,45 @@ class QuestionGeneratorService:
         short_methods: List[str] = []
         for m in method_list[:3]:
             cleaned_m = m.strip().rstrip(".")
-            if ":" in cleaned_m and len(cleaned_m) > 45:
-                cleaned_m = cleaned_m.split(":", 1)[0].strip()
+            if ":" in cleaned_m:
+                prefix_part, detail_part = cleaned_m.split(":", 1)
+                detail_short = detail_part.split(",")[0].split(";")[0].strip()
+                cleaned_m = detail_short if 3 <= len(detail_short) <= 55 else prefix_part.strip()
             if cleaned_m:
                 short_methods.append(cleaned_m)
         method_str = (
             f"các phương pháp và công cụ cốt lõi ({', '.join(short_methods)})"
             if short_methods
-            else "phương pháp luận và công cụ chuyên ngành đã lựa chọn"
+            else f"phương pháp và kiến trúc cốt lõi của đề tài '{title}'"
         )
         weakness_list = profile_data.defense_weaknesses if profile_data and profile_data.defense_weaknesses else []
-        weakness_str = (
-            weakness_list[0].strip().rstrip(".")
-            if weakness_list
-            else "phạm vi dữ liệu khảo sát và điều kiện kiểm thử thực tế"
+        raw_weak = weakness_list[0].strip().rstrip(".") if weakness_list else ""
+        if ":" in raw_weak:
+            raw_weak = raw_weak.split(":", 1)[1].strip() or raw_weak
+        weakness_str = raw_weak or "phạm vi dữ liệu khảo sát và điều kiện kiểm thử thực tế"
+
+        # Extract project-specific section topics from actual document chunks so two different theses never get identical fallback questions
+        distinct_sections: List[Tuple[str, List[int]]] = []
+        seen_sec_lower: Set[str] = set()
+        generic_sec_re = re.compile(
+            r"^(?:mở đầu|tổng quan|kết luận|tài liệu tham khảo|phụ lục|lời cảm ơn|mục lục|chương\s*\d+|phần\s*\d+)$",
+            re.IGNORECASE,
         )
+        for c in chunks:
+            sec = re.sub(
+                r"^\s*(?:chương|mục|phần)\s*\d+(?:\.\d+)*[:.\s-]*",
+                "",
+                (c.section_title or "").strip(),
+                flags=re.IGNORECASE,
+            ).strip(" .:-")
+            if 5 <= len(sec) <= 65 and not generic_sec_re.match(sec) and sec.lower() not in seen_sec_lower:
+                seen_sec_lower.add(sec.lower())
+                distinct_sections.append((sec, [c.id]))
+
+        sec_flow = distinct_sections[len(distinct_sections) // 2][0] if distinct_sections else f"nghiệp vụ cốt lõi trong '{title}'"
+        sec_design = distinct_sections[0][0] if len(distinct_sections) >= 2 else f"thiết kế giải pháp của '{title}'"
+        flow_chunks = distinct_sections[len(distinct_sections) // 2][1] if distinct_sections else None
+        design_chunks = distinct_sections[0][1] if len(distinct_sections) >= 2 else None
 
         chunk_ids = [c.id for c in chunks]
         c_p1 = chunk_ids[:2] if len(chunk_ids) >= 2 else chunk_ids
@@ -1984,25 +2084,25 @@ class QuestionGeneratorService:
             },
             {
                 "difficulty": QuestionDifficulty.MEDIUM,
-                "topic": "Thu thập & Xử lý số liệu",
-                "text": "Quy trình thu thập số liệu, khảo sát mẫu hoặc tiến hành thực nghiệm của đề tài được tổ chức như thế nào để đảm bảo tính khách quan và tin cậy?",
+                "topic": "Thiết kế & Giải pháp chuyên môn",
+                "text": f"Đối với nội dung '{sec_design}', phát hiện thực tế hoặc yêu cầu bài toán nào ảnh hưởng lớn nhất đến cách bạn thiết kế giải pháp?",
                 "outline": (
-                    "- Mô tả phương pháp chọn mẫu, quy mô mẫu hoặc điều kiện thực nghiệm.\n"
-                    "- Trình bày các bước làm sạch, xử lý và chuẩn hóa dữ liệu/số liệu.\n"
-                    "- Nêu biện pháp kiểm soát sai số và độ tin cậy của kết quả thu thập."
+                    f"- Trình bày yêu cầu bài toán cốt lõi gắn với nội dung '{sec_design}'.\n"
+                    "- Giải thích quyết định thiết kế đã lựa chọn và lý do phù hợp với bối cảnh đề tài.\n"
+                    "- Minh họa bằng một trường hợp hoặc thành phần cụ thể đã triển khai trong báo cáo."
                 ),
-                "chunks": c_p2,
+                "chunks": design_chunks or c_p2,
             },
             {
                 "difficulty": QuestionDifficulty.MEDIUM,
                 "topic": "Mô hình hóa & Quy trình giải pháp",
-                "text": "Trình bày chi tiết luồng xử lý hoặc quy trình thực hiện một nghiệp vụ/nội dung quan trọng nhất trong đề tài từ khâu tiếp nhận thông tin đến kết quả cuối cùng?",
+                "text": f"Hãy lấy một trường hợp đầu vào cụ thể thuộc phần '{sec_flow}' và giải thích chi tiết luồng xử lý từ lúc tiếp nhận đến kết quả đầu ra?",
                 "outline": (
                     "- Mô tả từng bước của quy trình theo trình tự logic thời gian.\n"
                     "- Giải thích các quy tắc kiểm tra tính hợp lệ và xử lý tại từng giai đoạn.\n"
                     "- Nêu rõ kết quả đầu ra và cách thức chuyển giao thông tin/dữ liệu."
                 ),
-                "chunks": c_p3,
+                "chunks": flow_chunks or c_p3,
             },
             {
                 "difficulty": QuestionDifficulty.MEDIUM,
@@ -2121,16 +2221,22 @@ class QuestionGeneratorService:
         except Exception:
             pass
 
-        # 4. If truncated at the end, attempt emergency balance of brackets
-        try:
-            if candidate.startswith("{") and not candidate.endswith("}"):
-                # Count open brackets and braces
-                open_braces = candidate.count("{") - candidate.count("}")
-                open_brackets = candidate.count("[") - candidate.count("]")
-                balanced = candidate.rstrip(", \n\r\t") + ("]" * max(0, open_brackets)) + ("}" * max(0, open_braces))
-                return json.loads(balanced)
-        except Exception:
-            pass
+        # 4. If truncated mid-stream (even after an inner item's '}'), balance open brackets/braces
+        for raw_cand in (candidate, cleaned[cleaned.find("{") :] if "{" in cleaned else ""):
+            if not raw_cand or not raw_cand.startswith("{"):
+                continue
+            # Trim back to the last complete '}' inside the array if cut mid-field
+            last_brace = raw_cand.rfind("}")
+            trimmed = raw_cand[: last_brace + 1] if last_brace != -1 else raw_cand
+            trimmed = re.sub(r",\s*([\]}])", r"\1", trimmed).rstrip(", \n\r\t")
+            open_braces = trimmed.count("{") - trimmed.count("}")
+            open_brackets = trimmed.count("[") - trimmed.count("]")
+            if open_braces > 0 or open_brackets > 0:
+                balanced = trimmed + ("]" * max(0, open_brackets)) + ("}" * max(0, open_braces))
+                try:
+                    return json.loads(balanced)
+                except Exception:
+                    pass
 
         return None
 

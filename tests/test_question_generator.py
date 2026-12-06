@@ -587,6 +587,76 @@ def test_question_generation_error_handling():
         db.close()
 
 
+def test_sessions_47_48_49_50_regressions():
+    print("\n--- 7. Test Regressions from Sessions #47, #48, #49, #50 ---")
+    svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+
+    # (a) Truncated JSON ending right after an inner item's '}' (root cause of #48/#49 empty parse)
+    truncated_raw = (
+        '{"questions": ['
+        '{"order_index": 1, "question_text": "Vì sao bạn chọn PostgreSQL?", "difficulty": "medium"}, '
+        '{"order_index": 2, "question_text": "Nếu tăng tải lên 500 người dùng thì sao?", "difficulty": "hard"}, '
+        '{"order_index": 3, "question_text": "Câu đang sinh dở bị cắt'
+    )
+    recovered = svc._extract_json(truncated_raw)
+    assert recovered is not None and len(recovered.get("questions", [])) == 2
+
+    # (b) Generic English CS nouns ('Backend', 'Database') allowed; foreign proper tech ('Kubernetes') still blocked
+    corpus = "hệ thống web quản lý đơn hàng sử dụng laravel và mysql với 50 người dùng"
+    bad_generic, _ = svc._has_unsupported_premise(
+        "Tại sao bạn tách riêng tầng Backend và Database khi xử lý đơn hàng?", corpus, {"50"}
+    )
+    assert not bad_generic
+    bad_foreign, reason_foreign = svc._has_unsupported_premise(
+        "Tại sao bạn triển khai cụm Kubernetes để điều phối container?", corpus, {"50"}
+    )
+    assert bad_foreign and "kubernetes" in reason_foreign
+
+    # (c) Section personification ('Mục Lý do chọn đề tài đã...') & gapped formula ref ('công thức tính điểm (2.2)')
+    st_sec, _ = svc._detect_spoken_question_issues(
+        "Mục Lý do chọn đề tài đã nêu lên những khó khăn nào của người học?", [], []
+    )
+    assert st_sec == "rewrite"
+    st_gap_formula, _ = svc._detect_spoken_question_issues(
+        "Bạn đã sử dụng công thức tính điểm (2.2) và (2.3) như thế nào?", [], []
+    )
+    assert st_gap_formula in ("drop", "rewrite")
+
+    # (d) Cognitive difficulty for optimization/example (Medium) & exception handling (Hard)
+    assert svc._classify_cognitive_difficulty(
+        "Bạn đã phải tối ưu hóa hiệu suất của hệ thống như thế nào? Hãy đưa ra một ví dụ cụ thể.",
+        "- Nêu kỹ thuật tối ưu\n- Đưa ví dụ thực tế",
+    ) == QuestionDifficulty.MEDIUM
+    assert svc._classify_cognitive_difficulty(
+        "Bạn xử lý ngoại lệ như thế nào khi dịch vụ bên ngoài gặp sự cố?",
+        "- Nêu cơ chế bắt lỗi và dự phòng",
+    ) == QuestionDifficulty.HARD
+
+    # (e) Topic competency review fixes 'Nâng cao kiến thức về...' and outline-masked wrong topic ('Công thức tính điểm' on PostgreSQL)
+    items = [
+        GeneratedQuestionItem(
+            order_index=1,
+            question_text="Bạn đã phải tối ưu hóa hiệu suất của hệ thống như thế nào?",
+            difficulty=QuestionDifficulty.MEDIUM,
+            topic_competency="Nâng cao kiến thức về hiệu suất hệ thống",
+            expected_answer_outline="- Giải thích cách tối ưu tốc độ phản hồi",
+            source_chunk_ids=[1],
+        ),
+        GeneratedQuestionItem(
+            order_index=2,
+            question_text="Tại sao bạn quyết định sử dụng PostgreSQL làm cơ sở dữ liệu chính?",
+            difficulty=QuestionDifficulty.MEDIUM,
+            topic_competency="Công thức tính điểm bài luyện nghe chép",
+            expected_answer_outline="- Phân tích ưu điểm của PostgreSQL đối với toàn vẹn dữ liệu",
+            source_chunk_ids=[2],
+        ),
+    ]
+    svc._review_topic_competencies(items)
+    assert items[0].topic_competency == "Hiệu năng & Mở rộng"
+    assert items[1].topic_competency == "Thiết kế Cơ sở dữ liệu"
+    print("PASS: All regressions from Sessions #47, #48, #49, #50 verified.")
+
+
 if __name__ == "__main__":
     print("==================================================")
     print("RUNNING QUESTION GENERATION & SPOKEN AUDIT TESTS")
@@ -597,6 +667,7 @@ if __name__ == "__main__":
     test_cognitive_difficulty_and_non_it_economics_project()
     test_question_generation_fallback()
     test_question_generation_error_handling()
+    test_sessions_47_48_49_50_regressions()
     print("\n==================================================")
     print(" ALL QUESTION GENERATION TESTS PASSED!")
     print("==================================================")
