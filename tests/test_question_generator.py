@@ -32,7 +32,7 @@ from app.schemas.question import (
 )
 from app.schemas.document import ChunkItem
 from app.schemas.knowledge_profile import KnowledgeProfileData
-from app.services.question_generator import QuestionGeneratorService
+from app.services.question_generator import QuestionGeneratorService, QuestionGenerationError
 from app.services.embedding_service import embedding_service
 from app.repositories.chunk_repo import chunk_repo
 
@@ -521,7 +521,7 @@ def test_cognitive_difficulty_and_non_it_economics_project():
 
 
 def test_question_generation_fallback():
-    print("\n--- 5. Test Question Generation Heuristic Fallback (Adapted to Document Size) ---")
+    print("\n--- 5. Test Truthful Failure (Default) & Explicit General Fallback Mode ---")
     db = TestingSessionLocal()
     orig_embed = embedding_service.embed_batch
     embedding_service.embed_batch = _offline_embed_batch
@@ -530,7 +530,20 @@ def test_question_generation_fallback():
         svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
         svc._call_ollama_generate_questions = lambda *args, **kwargs: []
 
-        result = svc.generate_questions_for_project(db, project.id, target_count=12)
+        # Default mode (allow_fallback=False) MUST fail truthfully instead of silently returning static templates
+        try:
+            svc.generate_questions_for_project(db, project.id, target_count=12)
+            assert False, "Expected QuestionGenerationError when 0 LLM questions survive and allow_fallback=False"
+        except QuestionGenerationError as gen_err:
+            assert gen_err.status_code == 422
+            assert gen_err.error_code == "generation_empty"
+            assert svc._last_generation_report.get("fallback_used") is False
+            assert svc._last_generation_report.get("status") == "failed"
+
+        # Explicit fallback mode (allow_fallback=True) generates audited general questions adapted to document size
+        result = svc.generate_questions_for_project(
+            db, project.id, target_count=12, allow_fallback=True
+        )
 
         # Fixture has 5 substantive chunks -> effective_target adapts to 5 (no bloated 12-question padding on short docs)
         assert result.total_questions == 5, f"Expected 5 questions adapted to 5-chunk doc, got {result.total_questions}"
@@ -545,7 +558,7 @@ def test_question_generation_fallback():
             status, reason = svc._detect_spoken_question_issues(q.question_text, [], [])
             assert status == "ok", f"Fallback question failed spoken audit ({reason}): {q.question_text}"
 
-        print(f"PASS: Heuristic fallback generated {result.total_questions} audited questions for 5-chunk fixture.")
+        print(f"PASS: Default truthful failure (422) & explicit fallback ({result.total_questions} audited questions) verified.")
     finally:
         embedding_service.embed_batch = orig_embed
         db.close()
@@ -657,6 +670,207 @@ def test_sessions_47_48_49_50_regressions():
     print("PASS: All regressions from Sessions #47, #48, #49, #50 verified.")
 
 
+def test_p0_p1_json_normalization_microbatches_and_truthful_errors():
+    print("\n--- 8. Test P0/P1: 6 JSON Shapes, Truncated Braces/Quotes, Rewritten Idx, Micro-Batch Fault Isolation ---")
+    import json as _json
+    import httpx
+
+    svc = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+
+    # 8.1 Build 14 valid items containing braces {}, escaped quotes \", and newlines \n inside text
+    sample_14 = [
+        {
+            "order_index": i,
+            "question_text": f'Câu hỏi #{i}: Với biểu thức "{{x: {i}}}" và trường hợp "biên",\nvì sao bạn chọn giải pháp số {i}?',
+            "difficulty": "medium" if i % 2 == 0 else "hard",
+            "topic_competency": f"Chủ đề {i}",
+            "expected_answer_outline": [f"Ý 1 cho phương án {i}", f"Ý 2 so sánh đánh đổi {i}"],
+            "source_refs": ["S1"],
+        }
+        for i in range(1, 15)
+    ]
+
+    full_obj_str = _json.dumps({"questions": sample_14}, ensure_ascii=False)
+    full_arr_str = _json.dumps(sample_14, ensure_ascii=False)
+    md_arr_closed = f"Dưới đây là 14 câu hỏi:\n```json\n{full_arr_str}\n```"
+    md_arr_unclosed = f"Dưới đây là 14 câu hỏi:\n```json\n{full_arr_str}"
+    trunc_arr_14 = full_arr_str[:-45]  # cuts right inside item #14
+    trunc_obj_14 = full_obj_str[:-45]  # cuts right inside item #14
+
+    for label, payload_str, expected_n in [
+        ("full_object", full_obj_str, 14),
+        ("raw_array", full_arr_str, 14),
+        ("md_array_closed", md_arr_closed, 14),
+        ("md_array_unclosed", md_arr_unclosed, 14),
+        ("truncated_array_at_14", trunc_arr_14, 13),
+        ("truncated_object_at_14", trunc_obj_14, 13),
+    ]:
+        items, shape = svc._extract_items(payload_str, key="questions")
+        assert len(items) == expected_n, f"{label}: expected {expected_n} items, got {len(items)} (shape={shape})"
+
+    # 8.2 Malformed sibling item doesn't drop valid items; rewritten array maps idx cleanly
+    mixed_raw = _json.dumps({
+        "questions": [
+            "bad-string-item",
+            12345,
+            {"question_text": "Vì sao bạn sử dụng Laravel cho xử lý đơn hàng?", "difficulty": "medium", "source_refs": ["S1"]},
+        ]
+    }, ensure_ascii=False)
+    mixed_items, _ = svc._extract_items(mixed_raw, key="questions")
+    assert len(mixed_items) == 1
+
+    rw_arr_raw = '```json\n[{"idx": 2, "question_text": "Qua khảo sát thị trường, phát hiện nào ảnh hưởng nhất đến thiết kế?", "expected_answer_outline": ["Ý 1", "Ý 2"]}]\n```'
+    rw_items, _ = svc._extract_items(rw_arr_raw, key="rewritten")
+    assert len(rw_items) == 1 and rw_items[0]["idx"] == 2
+
+    # 8.3 Sanitize leaked chunk #603 / [S1] in topic_competency and expected_answer_outline
+    q_leak = GeneratedQuestionItem(
+        order_index=1,
+        question_text="Qua khảo sát thị trường giao đồ ăn, phát hiện nào ảnh hưởng nhất đến thiết kế của bạn?",
+        difficulty=QuestionDifficulty.MEDIUM,
+        topic_competency="Khảo sát từ [S1] chunk #603",
+        expected_answer_outline="- Đối chiếu chunk #603 và [S1] về chiết khấu ứng dụng.\n- Giải thích quyết định thiết kế.",
+        source_chunk_ids=[1],
+    )
+    cleaned_aud = svc._audit_and_refine_spoken_questions(
+        project=ThesisProject(title="TA-Food", topic="CNTT"),
+        questions=[q_leak],
+        active_chunks=[
+            DocumentChunk(
+                id=1,
+                chunk_index=0,
+                page_number=5,
+                section_title="Khảo sát thị trường",
+                text="Qua khảo sát thị trường giao đồ ăn, các quán nhỏ chịu chiết khấu cao nên thiết kế web đặt trực tiếp.",
+            )
+        ],
+        allow_llm_rewrite=False,
+    )
+    assert len(cleaned_aud) == 1
+    assert "chunk" not in cleaned_aud[0].topic_competency.lower() and "S1" not in cleaned_aud[0].topic_competency
+    assert "chunk" not in cleaned_aud[0].expected_answer_outline.lower() and "S1" not in cleaned_aud[0].expected_answer_outline
+
+    # 8.4 Micro-batch fault isolation on a 14-chunk full thesis (Batch 2 fails, Batch 1 & 3 survive!)
+    db = TestingSessionLocal()
+    orig_embed = embedding_service.embed_batch
+    embedding_service.embed_batch = _offline_embed_batch
+    try:
+        full_proj = ThesisProject(
+            student_id=1,
+            title="Hệ thống Quản lý Kho Thông minh IoT",
+            topic="Kỹ thuật phần mềm",
+            status="IN_PROGRESS",
+        )
+        db.add(full_proj)
+        db.commit()
+        db.refresh(full_proj)
+
+        doc_full = Document(
+            project_id=full_proj.id,
+            original_filename="KhoThongMinh.pdf",
+            mime_type="application/pdf",
+            storage_path="path/kho.pdf",
+            file_size=50000,
+            content_hash="hash_kho_14",
+            version=1,
+            processing_status="ready",
+        )
+        db.add(doc_full)
+        db.commit()
+        db.refresh(doc_full)
+
+        topics_14 = [
+            ("Tổng quan bài toán kho", "Đề tài giải quyết bài toán kiểm kê kho bằng cảm biến RFID giảm sai lệch tồn kho xuống dưới 2% tại kho doanh nghiệp vừa."),
+            ("Khảo sát hiện trạng", "Khảo sát 3 kho hàng cho thấy kiểm kê thủ công tốn 6 giờ mỗi đợt và thường phát sinh lỗi nhập liệu mã vạch."),
+            ("Kiến trúc hệ thống", "Hệ thống sử dụng kiến trúc sự kiện với FastAPI, MQTT Broker và PostgreSQL để xử lý luồng quét thẻ thời gian thực."),
+            ("Thiết kế cơ sở dữ liệu", "Cơ sở dữ liệu chuẩn hóa gồm bảng hàng hóa, lô nhập xuất, cảm biến RFID và nhật ký kiểm kê có khóa ngoại chặt chẽ."),
+            ("Giao thức MQTT", "Thiết bị đầu đọc RFID gửi gói tin JSON qua giao thức MQTT QoS 1 để tránh mất dữ liệu khi mạng Wi-Fi chập chờn."),
+            ("Xử lý trùng thẻ", "Bộ lọc trượt thời gian 3 giây loại bỏ các tín hiệu đọc lặp cùng một mã thẻ RFID đi qua cổng kho liên tiếp."),
+            ("Cảnh báo tồn kho", "Thuật toán ngưỡng tồn kho tối thiểu tự động phát cảnh báo qua email khi số lượng khả dụng giảm dưới mức an toàn."),
+            ("Phân quyền người dùng", "Cơ chế phân quyền RBAC tách rõ thủ kho, kế toán kho và quản trị viên bằng mã xác thực phiên có thời hạn."),
+            ("Tối ưu truy vấn báo cáo", "Áp dụng chỉ mục tổ hợp theo thời gian và mã kho giúp giảm thời gian xuất báo cáo nhập xuất tồn từ 4 giây xuống 350 ms."),
+            ("Triển khai biên", "Thiết bị Raspberry Pi tại cổng kho lưu đệm cục bộ bằng SQLite khi mất kết nối máy chủ trung tâm."),
+            ("Kiểm thử hiệu năng", "Thử nghiệm đọc đồng thời 120 thẻ RFID mỗi phút đạt tỷ lệ nhận diện 98.5% trong điều kiện không bị che chắn kim loại."),
+            ("Kiểm thử chịu lỗi", "Khi ngắt mạng 10 phút, thiết bị biên đồng bộ lại toàn bộ 450 bản ghi lưu đệm mà không bị trùng đơn nhập."),
+            ("Hạn chế nhiễu kim loại", "Thẻ RFID thụ động bị suy giảm tín hiệu mạnh khi dán trực tiếp lên thùng kim loại và chưa thử nghiệm ở kho lạnh."),
+            ("Hướng phát triển", "Giai đoạn sau dự kiến tích hợp dự báo nhu cầu nhập hàng và mở rộng hỗ trợ nhiều chi nhánh kho liên tỉnh."),
+        ]
+        chunk_items = [
+            ChunkItem(chunk_index=i, section_title=sec, page_number=i + 3, text=txt)
+            for i, (sec, txt) in enumerate(topics_14)
+        ]
+        embs = _offline_embed_batch([c.text for c in chunk_items])
+        chunk_repo.bulk_create_chunks(db, full_proj.id, doc_full.id, chunk_items, embs)
+        prof_full = ProjectKnowledgeProfile(
+            project_id=full_proj.id,
+            version=1,
+            profile_json=KnowledgeProfileData(
+                summary="Hệ thống quản lý kho thông minh sử dụng RFID, FastAPI, MQTT và PostgreSQL.",
+                objectives=["Giảm sai lệch tồn kho dưới 2%", "Tự động cảnh báo tồn kho tối thiểu"],
+                methodology_and_tech=["FastAPI", "MQTT", "PostgreSQL", "RFID", "Raspberry Pi"],
+                contributions=["Lưu đệm ngoại tuyến trên thiết bị biên"],
+                defense_weaknesses=["Suy giảm tín hiệu trên thùng kim loại"],
+                anticipated_questions=[],
+            ).model_dump(),
+            source_document_ids=[doc_full.id],
+            status="ready",
+        )
+        db.add(prof_full)
+        db.commit()
+
+        call_num = {"n": 0}
+        def fake_batched_call(project, profile_data, chunks, target_count=4, existing_questions=None):
+            call_num["n"] += 1
+            # Fail batch 2 (calls 2 & 3 = initial + 1 batch retry) to verify fault isolation!
+            if call_num["n"] in (2, 3):
+                raise httpx.ReadTimeout("Simulated batch 2 timeout")
+            out = []
+            for idx_c, ch in enumerate(chunks[:target_count], start=1):
+                if call_num["n"] == 1:
+                    q_txt = f"Tại sao bạn thiết kế phần {ch.section_title.lower()} như trình bày trong đồ án kho RFID?"
+                    diff = QuestionDifficulty.MEDIUM
+                else:
+                    q_txt = f"Nếu mở rộng quy mô {ch.section_title.lower()} lên gấp 5 lần, rủi ro nào phát sinh đầu tiên?"
+                    diff = QuestionDifficulty.HARD
+                out.append(
+                    GeneratedQuestionItem(
+                        order_index=idx_c,
+                        question_text=q_txt,
+                        difficulty=diff,
+                        topic_competency=ch.section_title[:30],
+                        expected_answer_outline=f"- {ch.text[:95]}\n- Chứng minh hiệu quả thực tế của {ch.section_title.lower()}.",
+                        source_chunk_ids=[ch.id],
+                    )
+                )
+            return out
+
+        svc_batch = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+        svc_batch._call_ollama_generate_questions = fake_batched_call
+        res_partial = svc_batch.generate_questions_for_project(db, full_proj.id, target_count=12)
+        assert res_partial.total_questions >= 6, f"Expected surviving batches to yield >= 6 questions, got {res_partial.total_questions}"
+        report = svc_batch._last_generation_report
+        assert report.get("generation_id") and report.get("fallback_used") is False
+        assert len(report.get("batch_sizes", [])) == 3
+
+        # 8.5 Complete Ollama ConnectError on all batches raises 503 QuestionGenerationError
+        svc_down = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+        def fake_conn_err(*args, **kwargs):
+            raise httpx.ConnectError("Connection refused")
+        svc_down._call_ollama_generate_questions = fake_conn_err
+        try:
+            svc_down.generate_questions_for_project(db, full_proj.id, target_count=12)
+            assert False, "Expected 503 QuestionGenerationError when Ollama is down"
+        except QuestionGenerationError as down_err:
+            assert down_err.status_code == 503
+            assert down_err.error_code == "ollama_unavailable"
+            assert "Ollama" in down_err.message
+
+        print(f"PASS: All P0/P1 acceptance tests passed (6 JSON shapes, batch isolation={res_partial.total_questions} Qs, 503 outage).")
+    finally:
+        embedding_service.embed_batch = orig_embed
+        db.close()
+
+
 if __name__ == "__main__":
     print("==================================================")
     print("RUNNING QUESTION GENERATION & SPOKEN AUDIT TESTS")
@@ -668,6 +882,7 @@ if __name__ == "__main__":
     test_question_generation_fallback()
     test_question_generation_error_handling()
     test_sessions_47_48_49_50_regressions()
+    test_p0_p1_json_normalization_microbatches_and_truthful_errors()
     print("\n==================================================")
     print(" ALL QUESTION GENERATION TESTS PASSED!")
     print("==================================================")

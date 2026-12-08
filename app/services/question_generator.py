@@ -3,8 +3,11 @@ import logging
 import math
 import random
 import re
-from typing import List, Optional, Dict, Any, Tuple, Set
+import time
+import uuid
+from typing import List, Optional, Dict, Any, Tuple, Set, Literal
 import httpx
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -26,6 +29,47 @@ from app.services.embedding_service import embedding_service
 logger = logging.getLogger(__name__)
 
 
+class QuestionGenerationError(RuntimeError):
+    """Structured domain error raised when personalized question generation cannot succeed."""
+
+    def __init__(
+        self,
+        message: str,
+        error_code: str = "generation_failed",
+        status_code: int = 422,
+        generation_id: str = "",
+    ):
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+        self.status_code = status_code
+        self.generation_id = generation_id
+
+
+class LLMQuestionSchema(BaseModel):
+    """Pydantic schema passed to Ollama Structured Outputs (format) for reliable JSON."""
+
+    question_text: str
+    difficulty: Literal["easy", "medium", "hard"]
+    topic_competency: str
+    expected_answer_outline: List[str] = Field(min_length=2, max_length=3)
+    source_refs: List[str] = Field(min_length=1)
+
+
+class LLMQuestionBatchSchema(BaseModel):
+    questions: List[LLMQuestionSchema]
+
+
+class LLMRewriteItemSchema(BaseModel):
+    idx: int
+    question_text: str
+    expected_answer_outline: List[str] = Field(min_length=2, max_length=3)
+
+
+class LLMRewriteBatchSchema(BaseModel):
+    rewritten: List[LLMRewriteItemSchema]
+
+
 class QuestionGeneratorService:
     """
     Service to generate balanced, academic graduation defense practice questions (12-15 questions)
@@ -42,17 +86,78 @@ class QuestionGeneratorService:
         self.base_url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
         self.model = model or settings.LLM_MODEL
         self.timeout = timeout_seconds
+        self._last_generation_report: Dict[str, Any] = {}
+        self._active_run_metrics: Optional[Dict[str, Any]] = None
+
+    def _record_drop(self, reason: str) -> None:
+        if self._active_run_metrics is None:
+            return
+        drops = self._active_run_metrics.setdefault("drop_reasons", {})
+        drops[reason] = drops.get(reason, 0) + 1
+
+    @staticmethod
+    def _is_ollama_transport_error(exc: Exception) -> bool:
+        return isinstance(
+            exc,
+            (
+                httpx.ConnectError,
+                httpx.ConnectTimeout,
+                httpx.ReadTimeout,
+                httpx.WriteTimeout,
+                httpx.PoolTimeout,
+                httpx.NetworkError,
+                httpx.RemoteProtocolError,
+                httpx.HTTPStatusError,
+            ),
+        )
+
+    @staticmethod
+    def _plan_micro_batches(
+        sample_chunks: List[DocumentChunk],
+        round1_target: int,
+        is_full_thesis: bool,
+    ) -> List[Tuple[List[DocumentChunk], int]]:
+        """
+        Split a full-thesis generation into 3 compact micro-batches (e.g., 4+4+4 or 5+5+4)
+        so Qwen 2.5 3B stays fast, adheres tightly to JSON schema, and isolates failures per batch.
+        """
+        if not is_full_thesis or len(sample_chunks) < 9 or round1_target <= 6:
+            return [(sample_chunks, round1_target)]
+
+        num_batches = 3
+        base_q = round1_target // num_batches
+        rem_q = round1_target % num_batches
+        batch_targets = [base_q + (1 if i < rem_q else 0) for i in range(num_batches)]
+
+        n_chunks = len(sample_chunks)
+        batches: List[Tuple[List[DocumentChunk], int]] = []
+        for idx, b_target in enumerate(batch_targets):
+            c_start = (idx * n_chunks) // num_batches
+            c_end = ((idx + 1) * n_chunks) // num_batches
+            b_chunks = sample_chunks[c_start:c_end]
+            # Ensure every batch has enough context chunks (>= b_target when available)
+            if len(b_chunks) < b_target and c_start > 0:
+                b_chunks = sample_chunks[max(0, c_end - b_target) : c_end]
+            if b_chunks:
+                batches.append((b_chunks, b_target))
+        return batches or [(sample_chunks, round1_target)]
 
     def generate_questions_for_project(
         self,
         db: Session,
         project_id: int,
         target_count: int = 12,
+        allow_fallback: bool = False,
     ) -> GeneratedQuestionSet:
         """
-        Generates 12-14 defense questions for a thesis project based on its Knowledge Profile
-        and representative document chunks.
+        Generates 12-15 evidence-grounded defense questions for a thesis project using
+        structured Ollama outputs, resilient micro-batches, spoken-aloud auditing, and
+        embedding-based verification. Never silently substitutes generic templates unless
+        allow_fallback=True is explicitly requested.
         """
+        generation_id = uuid.uuid4().hex[:12]
+        t_start = time.monotonic()
+
         project = project_repo.get_by_id(db, project_id)
         if not project:
             raise ValueError(f"Project #{project_id} không tồn tại.")
@@ -78,159 +183,264 @@ class QuestionGeneratorService:
             except Exception as e:
                 logger.warning(f"Error parsing profile JSON for project {project_id}: {e}")
 
-        # 3. Select representative chunks spanning the whole document and compute realistic target
+        # 3. Select representative chunks spanning the whole document and plan micro-batches
         substantive_chunks = self._get_substantive_chunks(active_chunks)
         is_full_thesis = len(substantive_chunks) >= 12 and target_count >= 12
         effective_target = min(target_count, max(4, len(substantive_chunks)))
-        # Allow 12-15 questions on a full thesis (over-requesting slightly in Round 1 to absorb quality filtering)
-        round1_target = min(15, max(effective_target + 2, 14)) if is_full_thesis else effective_target
+        # Request 12-14 candidates on a full thesis (e.g. 5+5+4 or 4+4+4) so 1-2 drops still yield ~12 grounded questions
+        round1_target = min(14, max(effective_target + 2, 12)) if is_full_thesis else effective_target
         max_final_count = min(15, max(effective_target, 14)) if is_full_thesis else effective_target
         sample_chunks = self._select_representative_chunks(
             active_chunks,
             max_chunks=min(15, max(round1_target, 12)),
             vary_selection=is_full_thesis,
         )
+        planned_batches = self._plan_micro_batches(sample_chunks, round1_target, is_full_thesis)
 
-        # 4. Round 1: Generate questions grounded in representative chunks
-        raw_questions: List[GeneratedQuestionItem] = []
+        run_metrics: Dict[str, Any] = {
+            "generation_id": generation_id,
+            "project_id": project_id,
+            "model": self.model,
+            "requested_questions": target_count,
+            "effective_target": effective_target,
+            "batch_sizes": [b_target for _, b_target in planned_batches],
+            "batches": [],
+            "parsed_items": 0,
+            "passed_item_validation": 0,
+            "passed_spoken_audit": 0,
+            "passed_grounding": 0,
+            "after_deduplication": 0,
+            "final_questions": 0,
+            "drop_reasons": {},
+            "status": "running",
+            "fallback_used": False,
+        }
+        self._active_run_metrics = run_metrics
+
+        def _emit_summary(status_label: str, fallback_used: bool = False, error_detail: Optional[str] = None) -> None:
+            run_metrics["status"] = status_label
+            run_metrics["fallback_used"] = fallback_used
+            run_metrics["generation_seconds"] = round(time.monotonic() - t_start, 2)
+            if error_detail:
+                run_metrics["error"] = error_detail
+            self._last_generation_report = dict(run_metrics)
+            logger.info("question_generation_summary %s", json.dumps(run_metrics, ensure_ascii=False))
+
         try:
-            raw_questions = self._call_ollama_generate_questions(
-                project=project,
-                profile_data=profile_data,
-                chunks=sample_chunks,
-                target_count=round1_target,
-            )
-        except Exception as e:
-            logger.warning(f"Ollama question generation encountered error: {e}.")
+            # 4. Round 1: Generate questions across resilient micro-batches (each batch maps S1..Sk -> real chunk_id immediately)
+            raw_questions: List[GeneratedQuestionItem] = []
+            ollama_transport_failures = 0
+            last_transport_err: Optional[Exception] = None
 
-        # 5. Audit spoken-aloud quality (rewriting salvageable flaws via source text), verify premises & re-ground
-        audited_questions = self._audit_and_refine_spoken_questions(
-            project=project,
-            questions=raw_questions,
-            active_chunks=active_chunks,
-            allow_llm_rewrite=True,
-        )
-        verified_scored = self._verify_and_reground_questions(
-            db=db,
-            project=project,
-            questions=audited_questions,
-            active_chunks=active_chunks,
-        )
-        deduped_scored = self._deduplicate_by_answer_equivalence(verified_scored)
-
-        # 6. Targeted top-up (max 1 extra LLM call) if short of 12+ questions OR lacking HARD questions on a full thesis
-        for q_item, _ in deduped_scored:
-            q_item.difficulty = self._classify_cognitive_difficulty(
-                q_item.question_text, q_item.expected_answer_outline
-            )
-        hard_now = sum(1 for q_item, _ in deduped_scored if q_item.difficulty == QuestionDifficulty.HARD)
-        min_hard_goal = max(2, round(effective_target * 0.25)) if is_full_thesis else 1
-        topup_count_goal = effective_target if is_full_thesis else max(6, round(effective_target * 0.67))
-        needs_topup = (
-            0 < len(deduped_scored)
-            and len(substantive_chunks) >= effective_target
-            and (len(deduped_scored) < topup_count_goal or (is_full_thesis and hard_now < min_hard_goal))
-        )
-        if needs_topup:
-            covered_chunk_ids = {
-                cid for q, _ in deduped_scored for cid in q.source_chunk_ids
-            }
-            covered_pages = {
-                c.page_number
-                for c in active_chunks
-                if c.id in covered_chunk_ids and c.page_number is not None
-            }
-            count_deficit = max(0, max_final_count - len(deduped_scored))
-            hard_deficit = max(0, (min_hard_goal + 1) - hard_now) if is_full_thesis else 0
-            needed = max(3, min(8, max(count_deficit, hard_deficit + 1)))
-            uncovered_chunks = self._select_uncovered_chunks(
-                substantive_chunks=substantive_chunks,
-                covered_chunk_ids=covered_chunk_ids,
-                covered_pages=covered_pages,
-                max_chunks=min(9, needed + 3),
-            )
-            if len(uncovered_chunks) < 2 and len(substantive_chunks) >= 4:
-                uncovered_chunks = [
-                    c for c in substantive_chunks if c.id not in covered_chunk_ids
-                ][: min(8, needed + 2)] or sample_chunks[-min(6, len(sample_chunks)) :]
-            if len(uncovered_chunks) >= 2:
-                try:
-                    extra_raw = self._call_ollama_generate_questions(
-                        project=project,
-                        profile_data=profile_data,
-                        chunks=uncovered_chunks,
-                        target_count=needed,
-                        existing_questions=[q for q, _ in deduped_scored],
-                    )
-                    if extra_raw:
-                        extra_audited = self._audit_and_refine_spoken_questions(
+            for b_idx, (batch_chunks, batch_target) in enumerate(planned_batches):
+                batch_ok = False
+                for b_retry in range(2):
+                    try:
+                        batch_items = self._call_ollama_generate_questions(
                             project=project,
-                            questions=extra_raw,
-                            active_chunks=active_chunks,
-                            allow_llm_rewrite=True,
+                            profile_data=profile_data,
+                            chunks=batch_chunks,
+                            target_count=batch_target,
+                            existing_questions=raw_questions if raw_questions else None,
                         )
-                        extra_verified = self._verify_and_reground_questions(
-                            db=db,
-                            project=project,
-                            questions=extra_audited,
-                            active_chunks=active_chunks,
+                        if batch_items:
+                            raw_questions.extend(batch_items)
+                            batch_ok = True
+                            break
+                        if b_retry == 0 and len(planned_batches) > 1:
+                            logger.warning(
+                                f"[{generation_id}] Batch {b_idx + 1}/{len(planned_batches)} returned 0 items; retrying batch once."
+                            )
+                        else:
+                            break
+                    except Exception as e:
+                        logger.warning(
+                            f"[{generation_id}] Batch {b_idx + 1}/{len(planned_batches)} attempt {b_retry + 1} failed: {type(e).__name__}: {e}"
                         )
-                        deduped_scored = self._deduplicate_by_answer_equivalence(
-                            deduped_scored + extra_verified
-                        )
-                except Exception as topup_err:
-                    logger.warning(f"Uncovered-section top-up skipped due to error: {topup_err}")
+                        if self._is_ollama_transport_error(e):
+                            last_transport_err = e
+                            # Don't waste another full timeout cycle on hard connection refusal
+                            if isinstance(e, httpx.ConnectError):
+                                break
+                        else:
+                            break
+                if not batch_ok and last_transport_err is not None:
+                    ollama_transport_failures += 1
 
-        # 7. Keep ALL verified LLM questions (12-15 on full thesis); use chunk-grounded heuristic ONLY if 0 valid
-        if not deduped_scored:
-            logger.info(
-                f"No verified LLM questions available for project #{project_id}; falling back to heuristic generator."
-            )
-            fallback_raw = self._build_heuristic_questions(
+            run_metrics["passed_item_validation"] = len(raw_questions)
+
+            # 5. Audit spoken-aloud quality (rewriting salvageable flaws via source text), verify premises & re-ground
+            audited_questions = self._audit_and_refine_spoken_questions(
                 project=project,
-                profile_data=profile_data,
-                chunks=sample_chunks,
-                target_count=effective_target,
-            )
-            questions = self._audit_and_refine_spoken_questions(
-                project=project,
-                questions=fallback_raw,
+                questions=raw_questions,
                 active_chunks=active_chunks,
-                allow_llm_rewrite=False,
+                allow_llm_rewrite=True,
             )
-            for q in questions:
-                q.difficulty = self._classify_cognitive_difficulty(
-                    q.question_text, q.expected_answer_outline
+            run_metrics["passed_spoken_audit"] = len(audited_questions)
+
+            verified_scored = self._verify_and_reground_questions(
+                db=db,
+                project=project,
+                questions=audited_questions,
+                active_chunks=active_chunks,
+            )
+            run_metrics["passed_grounding"] = len(verified_scored)
+
+            deduped_scored = self._deduplicate_by_answer_equivalence(verified_scored)
+            run_metrics["after_deduplication"] = len(deduped_scored)
+
+            # 6. Targeted top-up (max 1 extra compact batch) if short of target OR lacking HARD questions on a full thesis
+            for q_item, _ in deduped_scored:
+                q_item.difficulty = self._classify_cognitive_difficulty(
+                    q_item.question_text, q_item.expected_answer_outline
                 )
-            rank = {
-                QuestionDifficulty.EASY: 0,
-                QuestionDifficulty.MEDIUM: 1,
-                QuestionDifficulty.HARD: 2,
-            }
-            questions.sort(key=lambda item: rank.get(item.difficulty, 1))
-        else:
-            questions = self._finalize_verified_questions(
-                scored_questions=deduped_scored,
-                active_chunks=active_chunks,
-                target_count=max_final_count,
+            hard_now = sum(1 for q_item, _ in deduped_scored if q_item.difficulty == QuestionDifficulty.HARD)
+            min_hard_goal = max(2, round(effective_target * 0.25)) if is_full_thesis else 1
+            topup_count_goal = effective_target if is_full_thesis else max(6, round(effective_target * 0.67))
+            needs_topup = (
+                0 < len(deduped_scored)
+                and len(substantive_chunks) >= effective_target
+                and (len(deduped_scored) < topup_count_goal or (is_full_thesis and hard_now < min_hard_goal))
             )
+            if needs_topup:
+                covered_chunk_ids = {
+                    cid for q, _ in deduped_scored for cid in q.source_chunk_ids
+                }
+                covered_pages = {
+                    c.page_number
+                    for c in active_chunks
+                    if c.id in covered_chunk_ids and c.page_number is not None
+                }
+                count_deficit = max(0, effective_target - len(deduped_scored))
+                hard_deficit = max(0, min_hard_goal - hard_now) if is_full_thesis else 0
+                needed = max(2, min(5, max(count_deficit, hard_deficit + 1)))
+                uncovered_chunks = self._select_uncovered_chunks(
+                    substantive_chunks=substantive_chunks,
+                    covered_chunk_ids=covered_chunk_ids,
+                    covered_pages=covered_pages,
+                    max_chunks=min(7, needed + 2),
+                )
+                if len(uncovered_chunks) < 2 and len(substantive_chunks) >= 4:
+                    uncovered_chunks = [
+                        c for c in substantive_chunks if c.id not in covered_chunk_ids
+                    ][: min(6, needed + 2)] or sample_chunks[-min(5, len(sample_chunks)) :]
+                if len(uncovered_chunks) >= 2:
+                    try:
+                        extra_raw = self._call_ollama_generate_questions(
+                            project=project,
+                            profile_data=profile_data,
+                            chunks=uncovered_chunks,
+                            target_count=needed,
+                            existing_questions=[q for q, _ in deduped_scored],
+                        )
+                        if extra_raw:
+                            run_metrics["passed_item_validation"] += len(extra_raw)
+                            extra_audited = self._audit_and_refine_spoken_questions(
+                                project=project,
+                                questions=extra_raw,
+                                active_chunks=active_chunks,
+                                allow_llm_rewrite=True,
+                            )
+                            run_metrics["passed_spoken_audit"] += len(extra_audited)
+                            extra_verified = self._verify_and_reground_questions(
+                                db=db,
+                                project=project,
+                                questions=extra_audited,
+                                active_chunks=active_chunks,
+                            )
+                            run_metrics["passed_grounding"] += len(extra_verified)
+                            deduped_scored = self._deduplicate_by_answer_equivalence(
+                                deduped_scored + extra_verified
+                            )
+                            run_metrics["after_deduplication"] = len(deduped_scored)
+                    except Exception as topup_err:
+                        logger.warning(f"[{generation_id}] Uncovered-section top-up skipped due to error: {topup_err}")
 
-        # 8. Re-index orders contiguously and compile statistics
-        for idx, q in enumerate(questions, start=1):
-            q.order_index = idx
+            # 7. Truthful handling when 0 verified LLM questions survived (P0.3)
+            if not deduped_scored:
+                if not allow_fallback:
+                    if ollama_transport_failures >= len(planned_batches) and last_transport_err is not None:
+                        msg = (
+                            "Dịch vụ AI local (Ollama) đang gián đoạn hoặc phản hồi quá chậm. "
+                            "Tài liệu đồ án của bạn vẫn được giữ nguyên — hãy kiểm tra Ollama và bấm Thử lại."
+                        )
+                        _emit_summary("failed", fallback_used=False, error_detail=f"ollama_unavailable:{type(last_transport_err).__name__}")
+                        raise QuestionGenerationError(
+                            message=msg,
+                            error_code="ollama_unavailable",
+                            status_code=503,
+                            generation_id=generation_id,
+                        )
+                    msg = (
+                        "Hệ thống chưa tạo được câu hỏi đạt chuẩn căn cứ từ tài liệu trong lượt này "
+                        f"(mã phiên sinh: {generation_id}). Tài liệu của bạn vẫn được giữ nguyên — vui lòng bấm Thử lại."
+                    )
+                    _emit_summary("failed", fallback_used=False, error_detail="no_verified_questions")
+                    raise QuestionGenerationError(
+                        message=msg,
+                        error_code="generation_empty",
+                        status_code=422,
+                        generation_id=generation_id,
+                    )
 
-        easy_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.EASY)
-        med_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.MEDIUM)
-        hard_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.HARD)
+                logger.info(
+                    f"[{generation_id}] Explicit fallback mode enabled for project #{project_id}; building general defense questions."
+                )
+                fallback_raw = self._build_heuristic_questions(
+                    project=project,
+                    profile_data=profile_data,
+                    chunks=sample_chunks,
+                    target_count=effective_target,
+                )
+                questions = self._audit_and_refine_spoken_questions(
+                    project=project,
+                    questions=fallback_raw,
+                    active_chunks=active_chunks,
+                    allow_llm_rewrite=False,
+                )
+                for q in questions:
+                    q.difficulty = self._classify_cognitive_difficulty(
+                        q.question_text, q.expected_answer_outline
+                    )
+                rank = {
+                    QuestionDifficulty.EASY: 0,
+                    QuestionDifficulty.MEDIUM: 1,
+                    QuestionDifficulty.HARD: 2,
+                }
+                questions.sort(key=lambda item: rank.get(item.difficulty, 1))
+                final_status = "fallback"
+                used_fallback = True
+            else:
+                questions = self._finalize_verified_questions(
+                    scored_questions=deduped_scored,
+                    active_chunks=active_chunks,
+                    target_count=max_final_count,
+                )
+                final_status = "completed" if len(questions) >= effective_target else "partial"
+                used_fallback = False
 
-        return GeneratedQuestionSet(
-            project_id=project_id,
-            questions=questions,
-            total_questions=len(questions),
-            easy_count=easy_cnt,
-            medium_count=med_cnt,
-            hard_count=hard_cnt,
-        )
+            # 8. Re-index orders contiguously and compile statistics
+            for idx, q in enumerate(questions, start=1):
+                q.order_index = idx
+
+            easy_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.EASY)
+            med_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.MEDIUM)
+            hard_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.HARD)
+
+            run_metrics["final_questions"] = len(questions)
+            run_metrics["tier_counts"] = {"easy": easy_cnt, "medium": med_cnt, "hard": hard_cnt}
+            _emit_summary(final_status, fallback_used=used_fallback)
+
+            return GeneratedQuestionSet(
+                project_id=project_id,
+                questions=questions,
+                total_questions=len(questions),
+                easy_count=easy_cnt,
+                medium_count=med_cnt,
+                hard_count=hard_cnt,
+            )
+        finally:
+            self._active_run_metrics = None
 
     def _is_non_substantive_chunk(self, chunk: DocumentChunk) -> bool:
         """
@@ -617,8 +827,11 @@ class QuestionGeneratorService:
                 f"điền đầy đủ 'expected_answer_outline' (2-3 gạch đầu dòng) và 'source_refs' dưới dạng JSON hợp lệ."
             )
 
-        parsed_data: Optional[Dict[str, Any]] = None
+        raw_questions: List[Dict[str, Any]] = []
         raw_content = ""
+        question_json_schema = LLMQuestionBatchSchema.model_json_schema()
+        batch_num_predict = max(1200, min(2800, target_count * 260 + 350))
+
         for attempt in range(2):
             payload: Dict[str, Any] = {
                 "model": self.model,
@@ -629,41 +842,70 @@ class QuestionGeneratorService:
                 "stream": False,
                 "options": {
                     "num_ctx": 16384,
-                    "temperature": 0.65 if attempt == 0 else 0.45,
+                    "temperature": 0.45 if attempt == 0 else 0.35,
                     "repeat_penalty": 1.1,
-                    "num_predict": 2000 if existing_questions else 3200,
+                    "num_predict": batch_num_predict,
                 },
             }
-            # Only enforce grammar-constrained JSON mode on retry (keeps attempt 1 fast on CPU)
-            if attempt == 1:
+            # P0.2: Enforce Pydantic Structured Outputs schema from attempt 0; fall back to unconstrained JSON if schema rejected
+            if attempt == 0:
+                payload["format"] = question_json_schema
+            else:
                 payload["format"] = "json"
+
+            batch_stat: Dict[str, Any] = {
+                "target": target_count,
+                "attempt": attempt + 1,
+                "used_schema": attempt == 0,
+            }
             try:
                 with httpx.Client(timeout=self.timeout) as client:
                     resp = client.post(f"{self.base_url}/api/chat", json=payload)
                     resp.raise_for_status()
                     res_json = resp.json()
                     raw_content = res_json.get("message", {}).get("content", "").strip()
-                parsed_data = self._extract_json(raw_content)
-                if parsed_data and isinstance(parsed_data.get("questions"), list) and len(parsed_data["questions"]) > 0:
+
+                batch_stat["done_reason"] = res_json.get("done_reason")
+                batch_stat["eval_count"] = res_json.get("eval_count")
+                batch_stat["prompt_eval_seconds"] = round((res_json.get("prompt_eval_duration") or 0) / 1e9, 2)
+                batch_stat["eval_seconds"] = round((res_json.get("eval_duration") or 0) / 1e9, 2)
+
+                extracted_items, json_shape = self._extract_items(raw_content, key="questions")
+                batch_stat["json_shape"] = json_shape
+                batch_stat["parsed_items"] = len(extracted_items)
+                if self._active_run_metrics is not None:
+                    self._active_run_metrics["batches"].append(batch_stat)
+
+                if extracted_items:
+                    raw_questions = extracted_items
+                    if self._active_run_metrics is not None:
+                        self._active_run_metrics["parsed_items"] += len(extracted_items)
                     break
+
                 logger.warning(
-                    f"Ollama question JSON invalid/empty on attempt {attempt + 1}/2. Raw snippet: {raw_content[:180]}"
+                    f"Ollama question JSON yielded 0 items on attempt {attempt + 1}/2 (shape={json_shape}). Raw snippet: {raw_content[:180]}"
                 )
             except Exception as req_err:
-                if attempt == 0:
+                batch_stat["error"] = f"{type(req_err).__name__}: {str(req_err)[:160]}"
+                if self._active_run_metrics is not None:
+                    self._active_run_metrics["batches"].append(batch_stat)
+                # If Ollama returned 400 on JSON schema, retry cleanly with plain JSON format; on ConnectError fail fast
+                if attempt == 0 and not isinstance(req_err, httpx.ConnectError):
                     logger.warning(f"Ollama question request failed on attempt 1/2 ({req_err}); retrying once...")
                 else:
                     raise
 
-        if not parsed_data or "questions" not in parsed_data:
-            logger.warning(f"LLM did not return 'questions' key after retries. Raw output: {raw_content[:200]}")
+        if not raw_questions:
+            logger.warning(f"LLM returned 0 parseable questions after retries. Raw output: {raw_content[:200]}")
             return []
 
-        raw_questions = parsed_data.get("questions", [])
         validated_items: List[GeneratedQuestionItem] = []
 
         chunks_by_id = {c.id: c for c in chunks}
         for item in raw_questions:
+            if not isinstance(item, dict):
+                self._record_drop("item_not_dict")
+                continue
             try:
                 diff_str = str(item.get("difficulty", "medium")).lower().strip()
                 if "easy" in diff_str or "dễ" in diff_str:
@@ -673,7 +915,7 @@ class QuestionGeneratorService:
                 else:
                     difficulty = QuestionDifficulty.MEDIUM
 
-                # Resolve S1..Sn source_refs (or legacy source_chunk_ids) to real chunk IDs — NEVER assign fake sequential fallback chunks
+                # Resolve S1..Sn source_refs (or legacy source_chunk_ids) to real chunk IDs inside THIS batch before merging
                 raw_refs = item.get("source_refs")
                 if raw_refs is None:
                     raw_refs = item.get("source_chunk_ids", [])
@@ -722,7 +964,10 @@ class QuestionGeneratorService:
                 )
                 if q_item.question_text and len(q_item.question_text) > 10:
                     validated_items.append(q_item)
+                else:
+                    self._record_drop("item_too_short")
             except Exception as parse_err:
+                self._record_drop("item_validation_error")
                 logger.warning(f"Error parsing question item: {parse_err}")
 
         return validated_items
@@ -1130,6 +1375,7 @@ class QuestionGeneratorService:
                 q.question_text, corpus_lower, corpus_numbers
             )
             if unsupported:
+                self._record_drop(f"premise:{reason}")
                 logger.info(
                     f"Dropped unsupported question ({reason}): {q.question_text[:90]}"
                 )
@@ -1205,23 +1451,47 @@ class QuestionGeneratorService:
 
                 if is_zero_mean_space:
                     if evidence_sim < 0.12 or shared_lex_count < 1:
+                        self._record_drop("grounding:offline_low_evidence")
                         logger.info(
                             f"Dropped offline low-evidence question (sim={evidence_sim:.3f}, lex={shared_lex_count}): {q.question_text[:90]}"
                         )
                         continue
                 else:
                     if evidence_sim < min_evidence_sim:
+                        self._record_drop("grounding:low_evidence")
                         logger.info(
                             f"Dropped low-evidence question (sim={evidence_sim:.3f}): {q.question_text[:90]}"
                         )
                         continue
                     if evidence_sim < 0.60 and q_tokens and shared_lex_count == 0:
+                        self._record_drop("grounding:borderline_zero_lex")
                         logger.info(
                             f"Dropped borderline question with zero lexical overlap (sim={evidence_sim:.3f}): {q.question_text[:90]}"
                         )
                         continue
 
-                q.source_chunk_ids = [c.id for c in final_chunks]
+                new_chunk_ids = [c.id for c in final_chunks]
+                if set(new_chunk_ids) != set(q.source_chunk_ids):
+                    # When sources were re-grounded, verify outline premise & sanitize stale markers against new sources
+                    cleaned_outline = self._strip_internal_source_markers(q.expected_answer_outline)
+                    outline_unsupported, _ = self._has_unsupported_premise(
+                        cleaned_outline, corpus_lower, corpus_numbers
+                    )
+                    if outline_unsupported or self._has_negation_contradiction(q.question_text, final_chunks):
+                        if self._has_negation_contradiction(q.question_text, final_chunks):
+                            self._record_drop("reground:negation_contradiction")
+                            continue
+                        q.expected_answer_outline = self._extract_and_normalize_outline(
+                            item={"expected_answer_outline": ""},
+                            question_text=q.question_text,
+                            topic_competency=q.topic_competency,
+                            difficulty=q.difficulty,
+                            matched_chunks=final_chunks,
+                        )
+                    else:
+                        q.expected_answer_outline = cleaned_outline
+
+                q.source_chunk_ids = new_chunk_ids
                 verified.append((q, evidence_sim))
             else:
                 # Offline / unit-test lexical re-grounding against active chunks
@@ -1242,6 +1512,7 @@ class QuestionGeneratorService:
 
                 scored_lex.sort(key=lambda pair: pair[1], reverse=True)
                 if not scored_lex or scored_lex[0][1] <= 0.0:
+                    self._record_drop("grounding:lexical_ungrounded")
                     logger.info(
                         f"Dropped lexically ungrounded question: {q.question_text[:90]}"
                     )
@@ -1255,7 +1526,11 @@ class QuestionGeneratorService:
                     q.source_chunk_ids = [cited_scores[0][0].id]
                     verified.append((q, 0.60 + cited_scores[0][1] * 0.3))
                 else:
+                    if self._has_negation_contradiction(q.question_text, [best_chunk]):
+                        self._record_drop("reground:negation_contradiction")
+                        continue
                     q.source_chunk_ids = [best_chunk.id]
+                    q.expected_answer_outline = self._strip_internal_source_markers(q.expected_answer_outline)
                     verified.append((q, 0.60 + best_ov * 0.3))
 
         return verified
@@ -1575,34 +1850,59 @@ class QuestionGeneratorService:
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": "\n".join(blocks)},
             ],
+            "format": LLMRewriteBatchSchema.model_json_schema(),
             "stream": False,
             "options": {
                 "num_ctx": 16384,
-                "temperature": 0.4,
+                "temperature": 0.35,
                 "repeat_penalty": 1.1,
-                "num_predict": 1200,
+                "num_predict": 1400,
             },
         }
 
         try:
-            with httpx.Client(timeout=min(45.0, self.timeout)) as client:
+            with httpx.Client(timeout=min(90.0, self.timeout)) as client:
                 resp = client.post(f"{self.base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 raw = resp.json().get("message", {}).get("content", "").strip()
-            parsed = self._extract_json(raw)
-            if not parsed or not isinstance(parsed.get("rewritten"), list):
+            rewritten_items, _ = self._extract_items(raw, key="rewritten")
+            if not rewritten_items:
                 return {}
-            out: Dict[int, Dict[str, str]] = {}
-            for entry in parsed["rewritten"]:
+            out: Dict[int, Dict[str, Any]] = {}
+            for entry in rewritten_items:
                 if isinstance(entry, dict) and str(entry.get("idx", "")).isdigit():
+                    raw_outline = entry.get("expected_answer_outline")
+                    if isinstance(raw_outline, list):
+                        outline_str = "\n".join(
+                            f"- {str(x).strip().lstrip('-•* ').strip()}"
+                            for x in raw_outline
+                            if str(x or "").strip()
+                        )
+                    else:
+                        outline_str = str(raw_outline or "").strip()
                     out[int(entry["idx"])] = {
                         "question_text": str(entry.get("question_text") or "").strip(),
-                        "expected_answer_outline": str(entry.get("expected_answer_outline") or "").strip(),
+                        "expected_answer_outline": outline_str,
                     }
             return out
         except Exception as err:
             logger.info(f"Spoken-question LLM rewrite unavailable or failed: {err}")
             return {}
+
+    @staticmethod
+    def _strip_internal_source_markers(text: str) -> str:
+        """Remove leaked internal source IDs ('[S1]', 'chunk #603', '#603') from outlines and topic labels."""
+        if not text:
+            return ""
+        cleaned = re.sub(r"\[\s*S\d{1,2}\s*\]", "", text)
+        cleaned = re.sub(r"\b(?:từ|theo|trong|ở|tại)\s+chunk\s*#?\s*\d+\b", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bchunk\s*#?\s*\d+\b", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\(\s*S\d{1,2}(?:\s*,\s*S\d{1,2})*\s*\)", "", cleaned)
+        cleaned = re.sub(r"\bS\d{1,2}\b", "", cleaned)
+        cleaned = re.sub(r"#\s*\d+", "", cleaned)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
+        return cleaned.strip()
 
     def _audit_and_refine_spoken_questions(
         self,
@@ -1626,18 +1926,26 @@ class QuestionGeneratorService:
         to_rewrite: List[Tuple[int, GeneratedQuestionItem, List[DocumentChunk], str]] = []
 
         for idx, q in enumerate(questions):
-            # Sanitize stray CJK characters in outline first
-            if q.expected_answer_outline and self._CJK_RE.search(q.expected_answer_outline):
-                stripped_outline = self._CJK_RE.sub("", q.expected_answer_outline)
-                stripped_outline = re.sub(r"[ \t]{2,}", " ", stripped_outline).strip()
-                matched_for_outline = [chunks_by_id[cid] for cid in q.source_chunk_ids if cid in chunks_by_id]
-                q.expected_answer_outline = self._extract_and_normalize_outline(
-                    item={"expected_answer_outline": stripped_outline if len(stripped_outline) >= 35 else ""},
-                    question_text=q.question_text,
-                    topic_competency=q.topic_competency,
-                    difficulty=q.difficulty,
-                    matched_chunks=matched_for_outline,
+            # Sanitize stray CJK characters and leaked internal source tags ('chunk #603', '[S1]') in topic & outline
+            if q.topic_competency:
+                cleaned_topic = self._strip_internal_source_markers(self._CJK_RE.sub("", q.topic_competency))
+                if cleaned_topic != q.topic_competency:
+                    q.topic_competency = self._sanitize_topic_competency(cleaned_topic, q.question_text, q.difficulty)
+
+            if q.expected_answer_outline:
+                has_cjk = bool(self._CJK_RE.search(q.expected_answer_outline))
+                cleaned_outline = self._strip_internal_source_markers(
+                    self._CJK_RE.sub("", q.expected_answer_outline)
                 )
+                if has_cjk or cleaned_outline != q.expected_answer_outline.strip():
+                    matched_for_outline = [chunks_by_id[cid] for cid in q.source_chunk_ids if cid in chunks_by_id]
+                    q.expected_answer_outline = self._extract_and_normalize_outline(
+                        item={"expected_answer_outline": cleaned_outline if len(cleaned_outline) >= 35 else ""},
+                        question_text=q.question_text,
+                        topic_competency=q.topic_competency,
+                        difficulty=q.difficulty,
+                        matched_chunks=matched_for_outline,
+                    )
 
             matched = [chunks_by_id[cid] for cid in q.source_chunk_ids if cid in chunks_by_id]
             if not matched and substantive_pool:
@@ -1657,6 +1965,7 @@ class QuestionGeneratorService:
             elif status == "rewrite" and allow_llm_rewrite and matched:
                 to_rewrite.append((idx, q, matched, reason))
             else:
+                self._record_drop(f"audit:{reason}")
                 logger.info(f"Blocked question failing spoken audit ({reason}): {q.question_text[:90]}")
 
         if to_rewrite:
@@ -1664,6 +1973,7 @@ class QuestionGeneratorService:
             for idx, orig_q, matched, orig_reason in to_rewrite:
                 rw = rewritten_map.get(idx)
                 if not rw or not rw.get("question_text"):
+                    self._record_drop(f"rewrite_missing:{orig_reason}")
                     logger.info(
                         f"Dropped question after unsuccessful rewrite ({orig_reason}): {orig_q.question_text[:90]}"
                     )
@@ -1674,6 +1984,7 @@ class QuestionGeneratorService:
                     new_q_text, matched, substantive_pool
                 )
                 if recheck_status != "ok":
+                    self._record_drop(f"rewrite_failed:{recheck_reason}")
                     logger.info(
                         f"Dropped rewritten question still failing audit ({recheck_reason}): {new_q_text[:90]}"
                     )
@@ -1681,7 +1992,9 @@ class QuestionGeneratorService:
 
                 orig_q.question_text = new_q_text
                 if rw.get("expected_answer_outline"):
-                    cleaned_rw_outline = self._CJK_RE.sub("", rw["expected_answer_outline"]).strip()
+                    cleaned_rw_outline = self._strip_internal_source_markers(
+                        self._CJK_RE.sub("", rw["expected_answer_outline"])
+                    )
                     orig_q.expected_answer_outline = self._extract_and_normalize_outline(
                         item={"expected_answer_outline": cleaned_rw_outline},
                         question_text=new_q_text,
@@ -2249,55 +2562,148 @@ class QuestionGeneratorService:
 
         return questions
 
-    def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
-        """Extract and parse JSON object from raw LLM output string."""
+    @staticmethod
+    def _rescue_json_objects_sequential(text: str, expected_key: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Safely recover complete JSON dict items from a truncated array or wrapper object using
+        json.JSONDecoder().raw_decode(). Handles nested braces, quotes, and newlines inside
+        strings without brittle character-counting heuristics.
+        """
+        if not text:
+            return []
+        decoder = json.JSONDecoder()
+        n = len(text)
+        pos = 0
+
+        # Anchor inside the target array if present (e.g. '"questions": [' or top-level '[')
+        if expected_key:
+            key_match = re.search(rf'"{re.escape(expected_key)}"\s*:\s*\[', text)
+            if key_match:
+                pos = key_match.end()
+        if pos == 0:
+            arr_pos = text.find("[")
+            if arr_pos != -1:
+                pos = arr_pos + 1
+
+        rescued: List[Dict[str, Any]] = []
+        while pos < n:
+            brace_pos = text.find("{", pos)
+            if brace_pos == -1:
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(text, brace_pos)
+                if isinstance(obj, dict):
+                    # If we decoded an outer wrapper dict containing the target list, unwrap it directly
+                    if expected_key and isinstance(obj.get(expected_key), list):
+                        return [x for x in obj[expected_key] if isinstance(x, dict)]
+                    rescued.append(obj)
+                pos = end_pos
+            except json.JSONDecodeError:
+                # Truncated final item reached — stop cleanly without guessing incomplete fields
+                break
+
+        if expected_key == "questions":
+            rescued = [item for item in rescued if "question_text" in item]
+        elif expected_key == "rewritten":
+            rescued = [item for item in rescued if "idx" in item and "question_text" in item]
+        return rescued
+
+    def _extract_json(self, text: str) -> Optional[Any]:
+        """
+        Extract and parse JSON (object OR top-level array, with or without Markdown fences)
+        from raw LLM output, falling back to sequential raw_decode rescue when truncated.
+        """
         if not text:
             return None
 
-        # 1. Clean markdown code fence if present
         cleaned = text.strip()
-        match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
-        if match:
-            candidate = match.group(1).strip()
+
+        # 1. Strip complete or unclosed Markdown code fences
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
+        if fence_match:
+            candidate = fence_match.group(1).strip()
         else:
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                candidate = cleaned[start : end + 1]
+            unclosed_fence = re.search(r"```(?:json)?\s*([\s\S]*)$", cleaned, re.IGNORECASE)
+            if unclosed_fence:
+                candidate = unclosed_fence.group(1).strip()
             else:
                 candidate = cleaned
 
-        # 2. Try direct load
-        try:
-            return json.loads(candidate)
-        except Exception:
-            pass
+        # Trim any prose preamble before the earliest JSON opener ('{' or '[' — whichever comes first!)
+        first_obj = candidate.find("{")
+        first_arr = candidate.find("[")
+        openers = [p for p in (first_obj, first_arr) if p != -1]
+        if openers:
+            start = min(openers)
+            candidate = candidate[start:].strip()
 
-        # 3. Clean trailing commas and try again
-        try:
-            sanitized = re.sub(r",\s*([\]}])", r"\1", candidate)
-            return json.loads(sanitized)
-        except Exception:
-            pass
+        # 2. Try direct load & trailing-comma load (handles both dict and top-level list)
+        for attempt_str in (candidate, re.sub(r",\s*([\]}])", r"\1", candidate)):
+            try:
+                return json.loads(attempt_str)
+            except Exception:
+                pass
+            # Also try raw_decode at index 0 in case trailing prose follows valid JSON
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(attempt_str, 0)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except Exception:
+                pass
 
-        # 4. If truncated mid-stream (even after an inner item's '}'), balance open brackets/braces
-        for raw_cand in (candidate, cleaned[cleaned.find("{") :] if "{" in cleaned else ""):
-            if not raw_cand or not raw_cand.startswith("{"):
-                continue
-            # Trim back to the last complete '}' inside the array if cut mid-field
-            last_brace = raw_cand.rfind("}")
-            trimmed = raw_cand[: last_brace + 1] if last_brace != -1 else raw_cand
-            trimmed = re.sub(r",\s*([\]}])", r"\1", trimmed).rstrip(", \n\r\t")
-            open_braces = trimmed.count("{") - trimmed.count("}")
-            open_brackets = trimmed.count("[") - trimmed.count("]")
-            if open_braces > 0 or open_brackets > 0:
-                balanced = trimmed + ("]" * max(0, open_brackets)) + ("}" * max(0, open_braces))
-                try:
-                    return json.loads(balanced)
-                except Exception:
-                    pass
+        # 3. Truncated output rescue via sequential raw_decode (no fragile brace counting!)
+        for task_key in ("questions", "rewritten"):
+            if f'"{task_key}"' in candidate:
+                rescued = self._rescue_json_objects_sequential(candidate, expected_key=task_key)
+                if rescued:
+                    return {task_key: rescued}
+
+        if candidate.startswith("["):
+            rescued_arr = self._rescue_json_objects_sequential(candidate, expected_key=None)
+            if rescued_arr:
+                return rescued_arr
 
         return None
+
+    def _extract_items(self, raw_text: str, key: str) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        Normalize parsed LLM output into a clean list of dict items for the requested task key
+        ('questions' or 'rewritten'), handling top-level lists, alternative keys, and truncated responses.
+        """
+        parsed = self._extract_json(raw_text)
+
+        if isinstance(parsed, dict):
+            direct = parsed.get(key)
+            if isinstance(direct, list):
+                items = [item for item in direct if isinstance(item, dict)]
+                if items:
+                    return items, "dict_key"
+            # Fallback aliases only for question generation (never mis-map rewritten idx payload)
+            if key == "questions":
+                for alt_key in ("cau_hoi", "items", "data", "results"):
+                    alt_val = parsed.get(alt_key)
+                    if isinstance(alt_val, list):
+                        items = [item for item in alt_val if isinstance(item, dict) and "question_text" in item]
+                        if items:
+                            return items, f"dict_alt:{alt_key}"
+                # Single question object returned directly without array wrapper
+                if "question_text" in parsed:
+                    return [parsed], "single_dict"
+        elif isinstance(parsed, list):
+            items = [item for item in parsed if isinstance(item, dict)]
+            if key == "questions":
+                items = [item for item in items if "question_text" in item] or items
+            elif key == "rewritten":
+                items = [item for item in items if "idx" in item] or items
+            if items:
+                return items, "top_level_list"
+
+        # Last-resort sequential object rescue directly on raw_text
+        rescued = self._rescue_json_objects_sequential(raw_text, expected_key=key)
+        if rescued:
+            return rescued, "raw_decode_rescued"
+
+        return [], "empty"
 
 
 # Global service instance

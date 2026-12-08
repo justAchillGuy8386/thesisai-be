@@ -24,7 +24,10 @@ from app.repositories.chunk_repo import chunk_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.repositories.session_repo import session_repo
 from app.repositories.question_repo import question_repo
-from app.services.question_generator import question_generator_service
+from app.services.question_generator import (
+    question_generator_service,
+    QuestionGenerationError,
+)
 from app.services.session_report_service import session_report_service
 from app.services.audio_privacy_service import audio_privacy_service
 
@@ -100,12 +103,24 @@ def create_practice_session(
     profile = knowledge_profile_repo.get_by_project_id(db, project_id)
     profile_version = profile.version if profile else 1
 
-    # 1. Generate questions
-    generated_set = question_generator_service.generate_questions_for_project(
-        db=db,
-        project_id=project_id,
-        target_count=request.target_questions,
-    )
+    # 1. Generate questions (truthful error reporting — never silently replace with static templates)
+    try:
+        generated_set = question_generator_service.generate_questions_for_project(
+            db=db,
+            project_id=project_id,
+            target_count=request.target_questions,
+            allow_fallback=request.use_general_fallback,
+        )
+    except QuestionGenerationError as gen_err:
+        raise HTTPException(
+            status_code=gen_err.status_code,
+            detail=gen_err.message,
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
 
     # 2. Create PracticeSession record
     session_obj = session_repo.create(

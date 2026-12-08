@@ -25,6 +25,10 @@ class PracticeSessionCreateRequest(BaseModel):
         le=20,
         description="Số lượng câu hỏi cần sinh (khuyến nghị 12 câu)",
     )
+    use_general_fallback: bool = Field(
+        default=False,
+        description="Chủ động cho phép dùng bộ câu hỏi tổng quát nếu AI local không sinh được câu hỏi cá nhân hóa.",
+    )
 
 
 class PracticeSessionListItemResponse(BaseModel):
