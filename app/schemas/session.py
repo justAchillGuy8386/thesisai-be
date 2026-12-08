@@ -1,8 +1,17 @@
-from datetime import datetime
-from typing import List, Optional
-from pydantic import BaseModel, Field
+from datetime import datetime, timezone
+from typing import Annotated, List, Optional
+from pydantic import BaseModel, Field, PlainSerializer
 
 from app.schemas.question import QuestionResponse
+
+
+def _serialize_utc_iso(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+UtcDatetime = Annotated[datetime, PlainSerializer(_serialize_utc_iso, return_type=str, when_used="json")]
 
 
 class PracticeSessionCreateRequest(BaseModel):
@@ -28,8 +37,8 @@ class PracticeSessionListItemResponse(BaseModel):
     total_questions: int = 0
     answered_questions: int = 0
     has_lecturer_note: bool = False
-    started_at: datetime
-    ended_at: Optional[datetime] = None
+    started_at: UtcDatetime
+    ended_at: Optional[UtcDatetime] = None
 
     class Config:
         from_attributes = True
@@ -42,8 +51,8 @@ class PracticeSessionDetailResponse(BaseModel):
     mode: str
     status: str
     knowledge_profile_version: int
-    started_at: datetime
-    ended_at: Optional[datetime] = None
+    started_at: UtcDatetime
+    ended_at: Optional[UtcDatetime] = None
     questions: List[QuestionResponse] = Field(default_factory=list)
 
     class Config:

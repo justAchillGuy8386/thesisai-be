@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas.session import UtcDatetime
+
 
 class CitedSourceItem(BaseModel):
     """Provenance citation resolved from DocumentChunk + Document."""
@@ -66,10 +68,10 @@ class SessionReportResponse(BaseModel):
     mode: str
     status: str  # in_progress | completed | partial_failed | cancelled
     knowledge_profile_version: int
-    started_at: datetime
-    ended_at: Optional[datetime] = None
+    started_at: UtcDatetime
+    ended_at: Optional[UtcDatetime] = None
     lecturer_note: Optional[str] = None
-    lecturer_note_updated_at: Optional[datetime] = None
+    lecturer_note_updated_at: Optional[UtcDatetime] = None
 
     # Completion & duration metrics
     total_questions: int = 0
@@ -124,8 +126,8 @@ class ProgressCurvePoint(BaseModel):
     session_number: int
     status: str
     mode: str
-    started_at: datetime
-    ended_at: Optional[datetime] = None
+    started_at: UtcDatetime
+    ended_at: Optional[UtcDatetime] = None
     total_questions: int = 0
     completed_questions: int = 0
     failed_questions: int = 0

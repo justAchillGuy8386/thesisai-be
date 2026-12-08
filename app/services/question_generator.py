@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import random
 import re
 from typing import List, Optional, Dict, Any, Tuple, Set
 import httpx
@@ -87,6 +88,7 @@ class QuestionGeneratorService:
         sample_chunks = self._select_representative_chunks(
             active_chunks,
             max_chunks=min(15, max(round1_target, 12)),
+            vary_selection=is_full_thesis,
         )
 
         # 4. Round 1: Generate questions grounded in representative chunks
@@ -392,15 +394,63 @@ class QuestionGeneratorService:
         pool = unseen_page_chunks if len(unseen_page_chunks) >= 2 else uncovered
         return self._select_representative_chunks(pool, max_chunks=max_chunks)
 
+    @staticmethod
+    def _effective_section_title(chunk: DocumentChunk) -> str:
+        """
+        Return a meaningful section title for a chunk. If chunk.section_title is missing or just
+        a bare page number / Roman numeral (e.g. 'vi', '2', '64' from PDF headers), extract the
+        first heading-like line from chunk.text if present.
+        """
+        raw_sec = re.sub(
+            r"^\s*(?:chương|mục|phần)\s*\d+(?:\.\d+)*[:.\s-]*",
+            "",
+            (chunk.section_title or "").strip(),
+            flags=re.IGNORECASE,
+        ).strip(" .:-")
+        if len(raw_sec) >= 4 and not re.fullmatch(r"(?:[0-9]+|[ivxlcdm]+)", raw_sec, re.IGNORECASE):
+            return raw_sec[:70]
+
+        lines = [ln.strip() for ln in (chunk.text or "").splitlines() if ln.strip()]
+        for ln in lines[:3]:
+            if re.fullmatch(r"(?:[0-9]+|[ivxlcdm]+)", ln, re.IGNORECASE):
+                continue
+            cleaned_ln = re.sub(
+                r"^\s*(?:chương|mục|phần)?\s*\d+(?:\.\d+)*[:.\s-]*",
+                "",
+                ln,
+                flags=re.IGNORECASE,
+            ).strip(" .:-•*")
+            is_heading = (
+                4 <= len(cleaned_ln) <= 70
+                and not cleaned_ln.endswith((".", ",", ";", "?"))
+                and (
+                    ln.isupper()
+                    or bool(re.match(r"^\s*(?:chương|mục|phần|\d+\.\d+|bảng\s+\d|hình\s+\d)", ln, re.IGNORECASE))
+                )
+            )
+            if is_heading:
+                return cleaned_ln
+        return ""
+
+    @staticmethod
+    def _clean_chunk_body_for_prompt(chunk: DocumentChunk, max_chars: int = 260) -> str:
+        """Strip leading bare page numbers (e.g. '64 \\n \\n') and compact whitespace for fast LLM context."""
+        raw = (chunk.text or "").strip()
+        raw = re.sub(r"^\s*(?:[0-9]{1,4}|[ivxlcdm]{1,6})\s*\n+", "", raw, flags=re.IGNORECASE)
+        return re.sub(r"\s+", " ", raw).strip()[:max_chars]
+
     def _select_representative_chunks(
         self,
         chunks: List[DocumentChunk],
         max_chunks: int = 12,
+        vary_selection: bool = False,
     ) -> List[DocumentChunk]:
         """
         Select an evenly stratified cross-section of substantive chunks spanning the entire
         document (from introduction through methods, implementation, results, and conclusion),
         filtering out TOC, list of figures/tables, cover pages, and caption-only noise.
+        When vary_selection=True, rotates among top-scoring candidates in each slice so repeated
+        sessions on the same thesis explore diverse paragraphs across every chapter.
         """
         substantive = self._get_substantive_chunks(chunks)
         if not substantive:
@@ -425,15 +475,25 @@ class QuestionGeneratorService:
             if not candidates:
                 continue
 
-            # Pick the most defense-worthy chunk in this slice, preferring unseen pages on close ties
-            best = max(
+            scored_cands = sorted(
                 candidates,
                 key=lambda c: (
                     self._score_chunk_askability(c)
                     + (0.6 if c.page_number is not None and c.page_number not in used_pages else 0.0),
                     len(c.text or ""),
                 ),
+                reverse=True,
             )
+            if vary_selection and len(scored_cands) >= 2:
+                top_score = self._score_chunk_askability(scored_cands[0])
+                near_top = [
+                    c for c in scored_cands[:3]
+                    if self._score_chunk_askability(c) >= (top_score - 2.2)
+                ]
+                best = random.choice(near_top) if near_top else scored_cands[0]
+            else:
+                best = scored_cands[0]
+
             selected.append(best)
             used_ids.add(best.id)
             if best.page_number is not None:
@@ -524,8 +584,8 @@ class QuestionGeneratorService:
             alias = f"S{idx}"
             alias_to_chunk[alias] = c
             valid_chunk_ids.add(c.id)
-            preview = re.sub(r"\s+", " ", (c.text or "").strip())[:360]
-            sec_clean = re.sub(r"^\s*(?:chương|mục|phần)\s*\d+(?:\.\d+)*[:.\s-]*", "", (c.section_title or "").strip(), flags=re.IGNORECASE).strip()
+            preview = self._clean_chunk_body_for_prompt(c, max_chars=260)
+            sec_clean = self._effective_section_title(c)
             sec_prefix = f"({sec_clean}) " if sec_clean and sec_clean.lower() not in preview.lower()[:80] else ""
             context_parts.append(
                 f"- [{alias} | Trang {c.page_number}]: {sec_prefix}{preview}"
@@ -566,14 +626,17 @@ class QuestionGeneratorService:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ],
-                "format": "json",
                 "stream": False,
                 "options": {
-                    "temperature": 0.6 if attempt == 0 else 0.45,
+                    "num_ctx": 16384,
+                    "temperature": 0.65 if attempt == 0 else 0.45,
                     "repeat_penalty": 1.1,
-                    "num_predict": 2200 if existing_questions else 3600,
+                    "num_predict": 2000 if existing_questions else 3200,
                 },
             }
+            # Only enforce grammar-constrained JSON mode on retry (keeps attempt 1 fast on CPU)
+            if attempt == 1:
+                payload["format"] = "json"
             try:
                 with httpx.Client(timeout=self.timeout) as client:
                     resp = client.post(f"{self.base_url}/api/chat", json=payload)
@@ -1514,6 +1577,7 @@ class QuestionGeneratorService:
             ],
             "stream": False,
             "options": {
+                "num_ctx": 16384,
                 "temperature": 0.4,
                 "repeat_penalty": 1.1,
                 "num_predict": 1200,
@@ -2012,12 +2076,7 @@ class QuestionGeneratorService:
             re.IGNORECASE,
         )
         for c in chunks:
-            sec = re.sub(
-                r"^\s*(?:chương|mục|phần)\s*\d+(?:\.\d+)*[:.\s-]*",
-                "",
-                (c.section_title or "").strip(),
-                flags=re.IGNORECASE,
-            ).strip(" .:-")
+            sec = self._effective_section_title(c)
             if 5 <= len(sec) <= 65 and not generic_sec_re.match(sec) and sec.lower() not in seen_sec_lower:
                 seen_sec_lower.add(sec.lower())
                 distinct_sections.append((sec, [c.id]))

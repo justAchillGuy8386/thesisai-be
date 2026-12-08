@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
+from app.schemas.session import UtcDatetime
+
 
 class LecturerProjectSummaryItem(BaseModel):
     """Concise monitoring summary of a thesis project supervised by a lecturer."""
@@ -28,9 +30,9 @@ class LecturerProjectSummaryItem(BaseModel):
     latest_session_id: Optional[int] = None
     latest_session_number: Optional[int] = None
     latest_session_status: Optional[str] = None
-    latest_session_at: Optional[datetime] = None
+    latest_session_at: Optional[UtcDatetime] = None
     noted_sessions_count: int = 0
-    updated_at: datetime
+    updated_at: UtcDatetime
 
 
 class LecturerProjectsResponse(BaseModel):
@@ -59,6 +61,6 @@ class LecturerNoteResponse(BaseModel):
     session_id: int
     project_id: int
     lecturer_note: Optional[str] = None
-    lecturer_note_updated_at: Optional[datetime] = None
+    lecturer_note_updated_at: Optional[UtcDatetime] = None
     message: str
 
