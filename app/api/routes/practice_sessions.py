@@ -1,3 +1,4 @@
+from collections import Counter
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -28,6 +29,7 @@ from app.services.question_generator import (
     question_generator_service,
     QuestionGenerationError,
 )
+from app.services.question_policy import choose12, STRICT_12
 from app.services.session_report_service import session_report_service
 from app.services.audio_privacy_service import audio_privacy_service
 
@@ -122,12 +124,13 @@ def create_practice_session(
             project_id=project_id,
             target_count=request.target_questions,
             allow_fallback=request.use_general_fallback,
+            defer_draft_clear=True,
         )
     except QuestionGenerationError as gen_err:
         raise HTTPException(
             status_code=gen_err.status_code,
-            detail=gen_err.detail if gen_err.status_code == 422 else gen_err.message,
-        )
+            detail=gen_err.detail,
+        ) from gen_err
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -137,44 +140,62 @@ def create_practice_session(
     # Guard before writing session to DB: never persist an incomplete standard session
     if not request.use_general_fallback:
         from app.schemas.question import QuestionDifficulty as _QD
+        items = generated_set.questions
+        actual = Counter(q.difficulty for q in items)
         expected_min = max(min_standard, request.target_questions)
-        quota_check = question_generator_service.quota_for_size(len(generated_set.questions))
-        tiers_valid = (
-            len(generated_set.questions) >= expected_min
-            and generated_set.easy_count >= quota_check[_QD.EASY]
-            and generated_set.medium_count >= quota_check[_QD.MEDIUM]
-            and generated_set.hard_count >= quota_check[_QD.HARD]
-        )
+        if request.target_questions == min_standard:
+            counts = tuple(actual[t] for t in (_QD.EASY, _QD.MEDIUM, _QD.HARD))
+            tiers_valid = len(items) == min_standard and choose12(counts, STRICT_12) == counts
+        else:
+            quota = question_generator_service.quota_for_size(len(items))
+            tiers_valid = len(items) >= expected_min and all(
+                actual[t] >= n for t, n in quota.items()
+            )
         if not tiers_valid:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail={
                     "code": "insufficient_verified_questions",
-                    "message": f"Bộ câu hỏi chưa đạt chuẩn tối thiểu {expected_min} câu cân bằng độ khó.",
+                    "message": f"Bộ câu hỏi chưa đạt chuẩn {'đúng 12' if request.target_questions == min_standard else f'tối thiểu {expected_min}'} câu cân bằng độ khó.",
                     "minimum": expected_min,
-                    "verified": len(generated_set.questions),
+                    "verified": len(items),
                     "tier_counts": {
-                        "easy": generated_set.easy_count,
-                        "medium": generated_set.medium_count,
-                        "hard": generated_set.hard_count,
+                        "easy": actual[_QD.EASY],
+                        "medium": actual[_QD.MEDIUM],
+                        "hard": actual[_QD.HARD],
                     },
+                    "can_resume": False,
+                    "stop_reason": "route_guard_rejected",
                 },
             )
 
-    # 2. Create PracticeSession record
-    session_obj = session_repo.create(
-        db=db,
-        project_id=project_id,
-        mode=request.mode,
-        knowledge_profile_version=profile_version,
-    )
+    # 2. Create PracticeSession record & bulk insert questions atomically (no orphan session if insert fails)
+    try:
+        session_obj = session_repo.create(
+            db=db,
+            project_id=project_id,
+            mode=request.mode,
+            knowledge_profile_version=profile_version,
+        )
 
-    # 3. Bulk insert questions
-    db_questions = question_repo.bulk_create(
-        db=db,
-        session_id=session_obj.id,
-        items=generated_set.questions,
-    )
+        # 3. Bulk insert questions
+        db_questions = question_repo.bulk_create(
+            db=db,
+            session_id=session_obj.id,
+            items=generated_set.questions,
+        )
+    except Exception:
+        db.rollback()
+        raise
+
+    # Clear draft ONLY after DB persistence succeeds (Section 4.1)
+    if not request.use_general_fallback:
+        question_generator_service.clear_preserved_draft(
+            student_id=int(project.student_id or 0),
+            project_id=project_id,
+            active_chunks=active_chunks,
+            target_count=request.target_questions,
+        )
 
     question_responses = _build_question_responses(db_questions)
 
