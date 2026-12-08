@@ -243,6 +243,22 @@ def setup_economics_project(db, student_id: int):
         chunks=chunks_data,
         embeddings=embs,
     )
+    econ_prof = ProjectKnowledgeProfile(
+        project_id=project.id,
+        version=1,
+        profile_json=KnowledgeProfileData(
+            summary="Nghiên cứu nhân tố ảnh hưởng sự hài lòng khách hàng cá nhân với ngân hàng số.",
+            objectives=["Đo lường sự hài lòng khách hàng", "Đề xuất hàm ý quản trị"],
+            methodology_and_tech=["Cronbach's Alpha", "EFA", "Hồi quy tuyến tính bội"],
+            contributions=["Xác định tác động của Bảo mật và Tiện ích"],
+            defense_weaknesses=["Lấy mẫu thuận tiện tại 1 chi nhánh duy nhất"],
+            anticipated_questions=[],
+        ).model_dump(),
+        source_document_ids=[doc.id],
+        status="ready",
+    )
+    db.add(econ_prof)
+    db.commit()
     return project
 
 
@@ -319,8 +335,19 @@ def test_question_generation_with_mocked_llm():
 
         svc._call_ollama_generate_questions = fake_generate
 
-        # Short 5-chunk document keeps the 3 verified LLM questions without wiping/padding fake templates
-        result = svc.generate_questions_for_project(db, project.id, target_count=12)
+        # Standard target_count=12 MUST reject a 3-question set (P0 minimum-12 guard)
+        try:
+            svc.generate_questions_for_project(db, project.id, target_count=12)
+            assert False, "Standard target_count=12 must not succeed with only 3 questions"
+        except QuestionGenerationError as short_err:
+            assert short_err.status_code == 422
+            assert short_err.error_code == "insufficient_verified_questions"
+            assert short_err.verified == 3 and short_err.minimum == 12
+
+        # Custom sub-12 internal call (target_count=3) keeps the 3 verified LLM questions cleanly
+        svc_sub = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+        svc_sub._call_ollama_generate_questions = fake_generate
+        result = svc_sub.generate_questions_for_project(db, project.id, target_count=3)
 
         assert result.total_questions == 3, f"Expected 3 verified questions kept, got {result.total_questions}"
         assert result.easy_count == 1
@@ -500,7 +527,7 @@ def test_cognitive_difficulty_and_non_it_economics_project():
             ]
 
         svc._call_ollama_generate_questions = fake_econ_llm
-        res = svc.generate_questions_for_project(db, econ_proj.id, target_count=12)
+        res = svc.generate_questions_for_project(db, econ_proj.id, target_count=3)
 
         assert res.total_questions == 3
         assert res.easy_count == 1, f"Listing limitations should downgrade to EASY, got counts {res.easy_count}/{res.medium_count}/{res.hard_count}"
@@ -667,7 +694,42 @@ def test_sessions_47_48_49_50_regressions():
     svc._review_topic_competencies(items)
     assert items[0].topic_competency == "Hiệu năng & Mở rộng"
     assert items[1].topic_competency == "Thiết kế Cơ sở dữ liệu"
-    print("PASS: All regressions from Sessions #47, #48, #49, #50 verified.")
+    # (f) P1 regressions: T11 difficulty edge cases, T12 clause-level premise check, & bracket placeholder block
+    assert svc._classify_cognitive_difficulty(
+        "Khi có đơn hàng mới, hệ thống hiển thị những trường thông tin nào?",
+        "- Hiển thị mã đơn, tên khách hàng, tổng tiền và trạng thái.",
+    ) == QuestionDifficulty.EASY
+    assert svc._classify_cognitive_difficulty(
+        "Bạn hãy liệt kê những chức năng hệ thống hỗ trợ khi mất kết nối?",
+        "- Lưu đệm cục bộ và xem lại danh sách đã tải.",
+    ) == QuestionDifficulty.EASY
+    assert svc._classify_cognitive_difficulty(
+        "Qua khảo sát thực tế, bạn nhận thấy gì về nhu cầu của người tiêu dùng đối với thông tin sản phẩm? Hãy đưa ra một ví dụ cụ thể từ nội dung đề tài để giải thích.",
+        "- Người mua quan tâm thông số kỹ thuật rõ ràng.",
+    ) == QuestionDifficulty.EASY
+
+    # T12: Leading unsupported assertion MUST be caught even when followed by a 'Nếu...' hypothetical sentence!
+    bad_mixed, mixed_reason = svc._has_unsupported_premise(
+        "Hệ thống đã thử nghiệm với 5000 người dùng đồng thời. Nếu mở rộng lên 20000 người dùng thì khâu nào nghẽn trước?",
+        corpus,
+        {"50"},
+    )
+    assert bad_mixed and "5000" in mixed_reason
+    bad_entity_mixed, ent_reason = svc._has_unsupported_premise(
+        "Hệ thống hiện đang gặp khó khăn khi vận hành trên Multimodal. Nếu mở rộng thêm hình ảnh thì cần đổi gì?",
+        corpus,
+        {"50"},
+    )
+    assert bad_entity_mixed and "multimodal" in ent_reason
+
+    # Unfilled bracket template copied from prompt ('Nếu [điều kiện biên/quy mô thay đổi]...') -> rewrite!
+    st_bracket, br_reason = svc._detect_spoken_question_issues(
+        "Nếu [điều kiện biên/quy mô thay đổi], khâu nào chịu ảnh hưởng đầu tiên và bạn ưu tiên đánh đổi yếu tố nào?",
+        [],
+        [],
+    )
+    assert st_bracket == "rewrite" and br_reason == "unfilled_template_bracket"
+    print("PASS: All regressions from Sessions #47..#50 & P1 (T11, T12, bracket template) verified.")
 
 
 def test_p0_p1_json_normalization_microbatches_and_truthful_errors():
@@ -818,39 +880,96 @@ def test_p0_p1_json_normalization_microbatches_and_truthful_errors():
         db.add(prof_full)
         db.commit()
 
+        from app.services.question_generator import _batch_tier_plan_var
+
+        # 8.4 (T02 & T06): Batch 2 fails, Round 0 yields 2+0+2=4, then multi-round top-up fills missing Easy/Med/Hard to reach >= 12 (3/5/4)!
         call_num = {"n": 0}
+        recorded_plans = []
+        all_full_chunks = chunk_repo.get_active_chunks_by_project(db, full_proj.id)
+
+        def _make_distinct_q(ch, tier: QuestionDifficulty, seq: int) -> GeneratedQuestionItem:
+            sec_l = ch.section_title.lower()
+            snippet = ch.text.split(".")[0][:70]
+            if tier == QuestionDifficulty.EASY:
+                q_txt = f"Bạn hãy tóm tắt mục tiêu chính liên quan tới việc {snippet.lower()}?"
+            elif tier == QuestionDifficulty.MEDIUM:
+                q_txt = f"Vì sao bạn quyết định chọn phương án {sec_l} khi {snippet.lower()}?"
+            else:
+                q_txt = f"Nếu điều kiện vận hành thay đổi đột biến ở khâu {snippet.lower()}, rủi ro lớn nhất là gì?"
+            return GeneratedQuestionItem(
+                order_index=seq,
+                question_text=q_txt,
+                difficulty=tier,
+                topic_competency=ch.section_title[:30],
+                expected_answer_outline=f"- {snippet}.\n- Phân tích căn cứ thực tế của {sec_l}.",
+                source_chunk_ids=[ch.id],
+            )
+
+        seq_counter = {"k": 0}
         def fake_batched_call(project, profile_data, chunks, target_count=4, existing_questions=None):
             call_num["n"] += 1
-            # Fail batch 2 (calls 2 & 3 = initial + 1 batch retry) to verify fault isolation!
-            if call_num["n"] in (2, 3):
+            plan = dict(_batch_tier_plan_var.get() or {})
+            recorded_plans.append(plan)
+            # Fail batch 2 on initial pass to verify fault isolation!
+            if call_num["n"] == 2:
                 raise httpx.ReadTimeout("Simulated batch 2 timeout")
+            # Build items matching requested tier_plan so top-up fills exact missing tiers (including Easy!)
+            wanted_tiers = (
+                [QuestionDifficulty.EASY] * int(plan.get("easy", 1))
+                + [QuestionDifficulty.MEDIUM] * int(plan.get("medium", 2))
+                + [QuestionDifficulty.HARD] * int(plan.get("hard", 1))
+            )[:target_count]
+            # Initial batches return only 2 items each (simulating T02 under-returning batches!)
+            if call_num["n"] in (1, 3):
+                wanted_tiers = wanted_tiers[:2]
             out = []
-            for idx_c, ch in enumerate(chunks[:target_count], start=1):
-                if call_num["n"] == 1:
-                    q_txt = f"Tại sao bạn thiết kế phần {ch.section_title.lower()} như trình bày trong đồ án kho RFID?"
-                    diff = QuestionDifficulty.MEDIUM
-                else:
-                    q_txt = f"Nếu mở rộng quy mô {ch.section_title.lower()} lên gấp 5 lần, rủi ro nào phát sinh đầu tiên?"
-                    diff = QuestionDifficulty.HARD
-                out.append(
-                    GeneratedQuestionItem(
-                        order_index=idx_c,
-                        question_text=q_txt,
-                        difficulty=diff,
-                        topic_competency=ch.section_title[:30],
-                        expected_answer_outline=f"- {ch.text[:95]}\n- Chứng minh hiệu quả thực tế của {ch.section_title.lower()}.",
-                        source_chunk_ids=[ch.id],
-                    )
-                )
+            for idx_t, t_diff in enumerate(wanted_tiers):
+                seq_counter["k"] += 1
+                ch = all_full_chunks[(seq_counter["k"] - 1) % len(all_full_chunks)]
+                out.append(_make_distinct_q(ch, t_diff, seq_counter["k"]))
             return out
 
-        svc_batch = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
+        svc_batch = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=5.0)
         svc_batch._call_ollama_generate_questions = fake_batched_call
-        res_partial = svc_batch.generate_questions_for_project(db, full_proj.id, target_count=12)
-        assert res_partial.total_questions >= 6, f"Expected surviving batches to yield >= 6 questions, got {res_partial.total_questions}"
+        res_complete = svc_batch.generate_questions_for_project(db, full_proj.id, target_count=12)
+        assert 12 <= res_complete.total_questions <= 15, f"Expected 12-15 questions, got {res_complete.total_questions}"
+        assert res_complete.easy_count >= 3 and res_complete.medium_count >= 5 and res_complete.hard_count >= 4
         report = svc_batch._last_generation_report
-        assert report.get("generation_id") and report.get("fallback_used") is False
-        assert len(report.get("batch_sizes", [])) == 3
+        assert report.get("status") == "completed" and report.get("fallback_used") is False
+        assert len(report.get("topup_rounds", [])) >= 2  # took multiple top-up rounds from 4 initial items to 12!
+
+        # 8.4b (T04 & T05): 12 total questions with 0 Easy, 4 Medium, 8 Hard MUST NOT pass as completed;
+        # top-up MUST request 0 Hard and >= 3 Easy!
+        skew_plans = []
+        skew_call = {"n": 0}
+        def fake_skewed_no_easy(project, profile_data, chunks, target_count=5, existing_questions=None):
+            skew_call["n"] += 1
+            plan = dict(_batch_tier_plan_var.get() or {})
+            skew_plans.append(plan)
+            if skew_call["n"] <= 3:
+                # Round 0 returns 4 Medium + 8 Hard = 12 total, 0 Easy!
+                tiers = ([QuestionDifficulty.MEDIUM] * 2 + [QuestionDifficulty.HARD] * 2) if skew_call["n"] <= 2 else ([QuestionDifficulty.HARD] * 4)
+                out = []
+                for t_d in tiers:
+                    seq_counter["k"] += 1
+                    ch = all_full_chunks[(seq_counter["k"] - 1) % len(all_full_chunks)]
+                    out.append(_make_distinct_q(ch, t_d, seq_counter["k"]))
+                return out
+            # Top-up refuses to return Easy -> must fail with 422 insufficient_difficulty_coverage!
+            return []
+
+        svc_skew = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=5.0)
+        svc_skew._call_ollama_generate_questions = fake_skewed_no_easy
+        try:
+            svc_skew.generate_questions_for_project(db, full_proj.id, target_count=12)
+            assert False, "12 questions with 0 Easy must not succeed!"
+        except QuestionGenerationError as skew_err:
+            assert skew_err.status_code == 422
+            assert skew_err.error_code == "insufficient_difficulty_coverage"
+            assert skew_err.missing_by_tier["easy"] == 3 and skew_err.missing_by_tier["hard"] == 0
+            # Verify top-up round explicitly requested 0 HARD and >= 3 EASY!
+            topup_plan_1 = skew_plans[3]
+            assert topup_plan_1.get("hard") == 0 and topup_plan_1.get("easy", 0) >= 3
 
         # 8.5 Complete Ollama ConnectError on all batches raises 503 QuestionGenerationError
         svc_down = QuestionGeneratorService(base_url="http://127.0.0.1:9", timeout_seconds=1.0)
@@ -865,7 +984,7 @@ def test_p0_p1_json_normalization_microbatches_and_truthful_errors():
             assert down_err.error_code == "ollama_unavailable"
             assert "Ollama" in down_err.message
 
-        print(f"PASS: All P0/P1 acceptance tests passed (6 JSON shapes, batch isolation={res_partial.total_questions} Qs, 503 outage).")
+        print(f"PASS: All P0/P1 acceptance tests passed (6 JSON shapes, multi-round top-up={res_complete.total_questions} Qs [E={res_complete.easy_count}/M={res_complete.medium_count}/H={res_complete.hard_count}], 0-Easy rejection, 503 outage).")
     finally:
         embedding_service.embed_batch = orig_embed
         db.close()

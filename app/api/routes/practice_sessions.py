@@ -103,6 +103,18 @@ def create_practice_session(
     profile = knowledge_profile_repo.get_by_project_id(db, project_id)
     profile_version = profile.version if profile else 1
 
+    # Standard personalized practice sessions require at least 12 verified questions
+    min_standard = question_generator_service.MIN_QUESTIONS
+    if not request.use_general_fallback and request.target_questions < min_standard:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "target_below_minimum",
+                "message": f"Phiên luyện tập tiêu chuẩn yêu cầu tối thiểu {min_standard} câu hỏi.",
+                "minimum": min_standard,
+            },
+        )
+
     # 1. Generate questions (truthful error reporting — never silently replace with static templates)
     try:
         generated_set = question_generator_service.generate_questions_for_project(
@@ -114,13 +126,40 @@ def create_practice_session(
     except QuestionGenerationError as gen_err:
         raise HTTPException(
             status_code=gen_err.status_code,
-            detail=gen_err.message,
+            detail=gen_err.detail if gen_err.status_code == 422 else gen_err.message,
         )
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(val_err),
         )
+
+    # Guard before writing session to DB: never persist an incomplete standard session
+    if not request.use_general_fallback:
+        from app.schemas.question import QuestionDifficulty as _QD
+        expected_min = max(min_standard, request.target_questions)
+        quota_check = question_generator_service.quota_for_size(len(generated_set.questions))
+        tiers_valid = (
+            len(generated_set.questions) >= expected_min
+            and generated_set.easy_count >= quota_check[_QD.EASY]
+            and generated_set.medium_count >= quota_check[_QD.MEDIUM]
+            and generated_set.hard_count >= quota_check[_QD.HARD]
+        )
+        if not tiers_valid:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "insufficient_verified_questions",
+                    "message": f"Bộ câu hỏi chưa đạt chuẩn tối thiểu {expected_min} câu cân bằng độ khó.",
+                    "minimum": expected_min,
+                    "verified": len(generated_set.questions),
+                    "tier_counts": {
+                        "easy": generated_set.easy_count,
+                        "medium": generated_set.medium_count,
+                        "hard": generated_set.hard_count,
+                    },
+                },
+            )
 
     # 2. Create PracticeSession record
     session_obj = session_repo.create(

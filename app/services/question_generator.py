@@ -1,3 +1,4 @@
+import contextvars
 import json
 import logging
 import math
@@ -29,6 +30,14 @@ from app.services.embedding_service import embedding_service
 logger = logging.getLogger(__name__)
 
 
+_run_metrics_var: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "question_gen_run_metrics", default=None
+)
+_batch_tier_plan_var: contextvars.ContextVar[Optional[Dict[str, int]]] = contextvars.ContextVar(
+    "question_gen_batch_tier_plan", default=None
+)
+
+
 class QuestionGenerationError(RuntimeError):
     """Structured domain error raised when personalized question generation cannot succeed."""
 
@@ -38,12 +47,29 @@ class QuestionGenerationError(RuntimeError):
         error_code: str = "generation_failed",
         status_code: int = 422,
         generation_id: str = "",
+        minimum: int = 12,
+        verified: int = 0,
+        tier_counts: Optional[Dict[str, int]] = None,
+        missing_by_tier: Optional[Dict[str, int]] = None,
     ):
         super().__init__(message)
         self.message = message
         self.error_code = error_code
         self.status_code = status_code
         self.generation_id = generation_id
+        self.minimum = minimum
+        self.verified = verified
+        self.tier_counts = tier_counts or {"easy": 0, "medium": 0, "hard": 0}
+        self.missing_by_tier = missing_by_tier or {"easy": 0, "medium": 0, "hard": 0}
+        self.detail: Dict[str, Any] = {
+            "code": self.error_code,
+            "message": self.message,
+            "generation_id": self.generation_id,
+            "minimum": self.minimum,
+            "verified": self.verified,
+            "tier_counts": self.tier_counts,
+            "missing_by_tier": self.missing_by_tier,
+        }
 
 
 class LLMQuestionSchema(BaseModel):
@@ -77,6 +103,20 @@ class QuestionGeneratorService:
     and grounded document chunk provenance.
     """
 
+    MIN_QUESTIONS: int = 12
+    TARGET_QUESTIONS: int = 14
+    MAX_QUESTIONS: int = 15
+    BATCH_SIZE: int = 5
+    MAX_TOPUP_ROUNDS: int = 3
+    PRESERVED_TTL_SECONDS: float = 900.0
+
+    DEFAULT_TIER_QUOTAS: Dict[int, Dict[QuestionDifficulty, int]] = {
+        12: {QuestionDifficulty.EASY: 3, QuestionDifficulty.MEDIUM: 5, QuestionDifficulty.HARD: 4},
+        13: {QuestionDifficulty.EASY: 3, QuestionDifficulty.MEDIUM: 6, QuestionDifficulty.HARD: 4},
+        14: {QuestionDifficulty.EASY: 3, QuestionDifficulty.MEDIUM: 6, QuestionDifficulty.HARD: 5},
+        15: {QuestionDifficulty.EASY: 4, QuestionDifficulty.MEDIUM: 6, QuestionDifficulty.HARD: 5},
+    }
+
     def __init__(
         self,
         base_url: Optional[str] = None,
@@ -87,13 +127,76 @@ class QuestionGeneratorService:
         self.model = model or settings.LLM_MODEL
         self.timeout = timeout_seconds
         self._last_generation_report: Dict[str, Any] = {}
-        self._active_run_metrics: Optional[Dict[str, Any]] = None
+        self._preserved_candidates: Dict[
+            Tuple[int, int, str], Tuple[float, List[Tuple[GeneratedQuestionItem, float]]]
+        ] = {}
+
+    @classmethod
+    def quota_for_size(cls, size: int) -> Dict[QuestionDifficulty, int]:
+        """Return exact (Easy, Medium, Hard) quota summing to size."""
+        if size in cls.DEFAULT_TIER_QUOTAS:
+            return dict(cls.DEFAULT_TIER_QUOTAS[size])
+        if size <= 1:
+            return {QuestionDifficulty.EASY: max(0, size), QuestionDifficulty.MEDIUM: 0, QuestionDifficulty.HARD: 0}
+        if size == 2:
+            return {QuestionDifficulty.EASY: 1, QuestionDifficulty.MEDIUM: 1, QuestionDifficulty.HARD: 0}
+        easy = max(1, round(size * 0.25))
+        hard = max(1, round(size * 0.33))
+        if easy + hard >= size:
+            hard = max(1, size - easy - 1)
+        med = max(1, size - easy - hard)
+        # Guarantee exact sum == size
+        diff = size - (easy + med + hard)
+        med += diff
+        return {
+            QuestionDifficulty.EASY: easy,
+            QuestionDifficulty.MEDIUM: med,
+            QuestionDifficulty.HARD: hard,
+        }
+
+    def _get_current_metrics(self) -> Optional[Dict[str, Any]]:
+        return _run_metrics_var.get()
 
     def _record_drop(self, reason: str) -> None:
-        if self._active_run_metrics is None:
+        metrics = _run_metrics_var.get()
+        if metrics is None:
             return
-        drops = self._active_run_metrics.setdefault("drop_reasons", {})
+        drops = metrics.setdefault("drop_reasons", {})
         drops[reason] = drops.get(reason, 0) + 1
+
+    @staticmethod
+    def _compute_doc_signature(active_chunks: List[DocumentChunk]) -> str:
+        if not active_chunks:
+            return "empty"
+        doc_ids = sorted({getattr(c, "document_id", 0) or 0 for c in active_chunks})
+        first_id = active_chunks[0].id
+        last_id = active_chunks[-1].id
+        return f"docs:{','.join(map(str, doc_ids))}:n={len(active_chunks)}:{first_id}-{last_id}"
+
+    def _load_preserved_pool(
+        self, key: Tuple[int, int, str]
+    ) -> List[Tuple[GeneratedQuestionItem, float]]:
+        entry = self._preserved_candidates.get(key)
+        if not entry:
+            return []
+        saved_at, items = entry
+        if (time.monotonic() - saved_at) > self.PRESERVED_TTL_SECONDS:
+            self._preserved_candidates.pop(key, None)
+            return []
+        return [(q.model_copy(deep=True), score) for q, score in items]
+
+    def _save_preserved_pool(
+        self, key: Tuple[int, int, str], pool: List[Tuple[GeneratedQuestionItem, float]]
+    ) -> None:
+        if not pool:
+            return
+        if len(self._preserved_candidates) >= 32:
+            oldest_k = min(self._preserved_candidates, key=lambda k: self._preserved_candidates[k][0])
+            self._preserved_candidates.pop(oldest_k, None)
+        self._preserved_candidates[key] = (
+            time.monotonic(),
+            [(q.model_copy(deep=True), score) for q, score in pool],
+        )
 
     @staticmethod
     def _is_ollama_transport_error(exc: Exception) -> bool:
@@ -111,36 +214,206 @@ class QuestionGeneratorService:
             ),
         )
 
-    @staticmethod
-    def _plan_micro_batches(
+    @classmethod
+    def _plan_initial_batches(
+        cls,
         sample_chunks: List[DocumentChunk],
-        round1_target: int,
-        is_full_thesis: bool,
-    ) -> List[Tuple[List[DocumentChunk], int]]:
+        initial_goal: int,
+    ) -> List[Tuple[List[DocumentChunk], int, Dict[str, int]]]:
         """
-        Split a full-thesis generation into 3 compact micro-batches (e.g., 4+4+4 or 5+5+4)
-        so Qwen 2.5 3B stays fast, adheres tightly to JSON schema, and isolates failures per batch.
+        Plan compact initial micro-batches (default 5 + 5 + 4 = 14 with tier plans 1/2/2, 1/2/2, 1/2/1)
+        across the document chunks. Works even when sample_chunks < 12 by reusing rich slices safely.
         """
-        if not is_full_thesis or len(sample_chunks) < 9 or round1_target <= 6:
-            return [(sample_chunks, round1_target)]
+        total_quota = cls.quota_for_size(initial_goal)
+        if initial_goal <= cls.BATCH_SIZE or len(sample_chunks) <= 2:
+            plan_dict = {
+                "easy": total_quota[QuestionDifficulty.EASY],
+                "medium": total_quota[QuestionDifficulty.MEDIUM],
+                "hard": total_quota[QuestionDifficulty.HARD],
+            }
+            return [(sample_chunks, initial_goal, plan_dict)]
 
-        num_batches = 3
-        base_q = round1_target // num_batches
-        rem_q = round1_target % num_batches
-        batch_targets = [base_q + (1 if i < rem_q else 0) for i in range(num_batches)]
+        batch_sizes: List[int] = []
+        rem = initial_goal
+        while rem > 0:
+            step = min(cls.BATCH_SIZE, rem)
+            # Avoid a tiny trailing batch of 1-2 items by balancing the last two batches (e.g. 14 -> 5, 5, 4; 12 -> 4, 4, 4)
+            if 0 < (rem - step) < 3 and rem >= 6:
+                step = (rem + 1) // 2
+            batch_sizes.append(step)
+            rem -= step
+
+        num_batches = len(batch_sizes)
+        rem_e = total_quota[QuestionDifficulty.EASY]
+        rem_m = total_quota[QuestionDifficulty.MEDIUM]
+        rem_h = total_quota[QuestionDifficulty.HARD]
 
         n_chunks = len(sample_chunks)
-        batches: List[Tuple[List[DocumentChunk], int]] = []
-        for idx, b_target in enumerate(batch_targets):
+        batches: List[Tuple[List[DocumentChunk], int, Dict[str, int]]] = []
+        for idx, b_size in enumerate(batch_sizes):
+            batches_left = num_batches - idx
+            b_e = min(b_size, math.ceil(rem_e / batches_left)) if rem_e > 0 else 0
+            b_m = min(b_size - b_e, math.ceil(rem_m / batches_left)) if rem_m > 0 else 0
+            b_h = max(0, b_size - b_e - b_m)
+            if b_h > rem_h:
+                surplus = b_h - rem_h
+                b_h = rem_h
+                add_m = min(surplus, max(0, rem_m - b_m))
+                b_m += add_m
+                b_e += surplus - add_m
+            rem_e = max(0, rem_e - b_e)
+            rem_m = max(0, rem_m - b_m)
+            rem_h = max(0, rem_h - b_h)
+
             c_start = (idx * n_chunks) // num_batches
             c_end = ((idx + 1) * n_chunks) // num_batches
             b_chunks = sample_chunks[c_start:c_end]
-            # Ensure every batch has enough context chunks (>= b_target when available)
-            if len(b_chunks) < b_target and c_start > 0:
-                b_chunks = sample_chunks[max(0, c_end - b_target) : c_end]
-            if b_chunks:
-                batches.append((b_chunks, b_target))
-        return batches or [(sample_chunks, round1_target)]
+            need_ctx = min(n_chunks, max(2, b_size))
+            if len(b_chunks) < need_ctx:
+                win_start = max(0, min(c_start, n_chunks - need_ctx))
+                b_chunks = sample_chunks[win_start : win_start + need_ctx]
+            batches.append((b_chunks or sample_chunks, b_size, {"easy": b_e, "medium": b_m, "hard": b_h}))
+
+        return batches
+
+    @staticmethod
+    def _count_pool_by_tier(
+        pool: List[Tuple[GeneratedQuestionItem, float]]
+    ) -> Dict[QuestionDifficulty, int]:
+        counts = {
+            QuestionDifficulty.EASY: 0,
+            QuestionDifficulty.MEDIUM: 0,
+            QuestionDifficulty.HARD: 0,
+        }
+        for q, _ in pool:
+            counts[q.difficulty] = counts.get(q.difficulty, 0) + 1
+        return counts
+
+    def _select_valid_set(
+        self,
+        pool: List[Tuple[GeneratedQuestionItem, float]],
+        allowed_sizes: List[int],
+        active_chunks: List[DocumentChunk],
+    ) -> Optional[List[GeneratedQuestionItem]]:
+        """
+        Attempt to select the largest valid question set in allowed_sizes (e.g. [15, 14, 13, 12])
+        whose real classified cognitive difficulties satisfy quota_for_size(size).
+        NEVER relabels difficulty to force-fit a quota.
+        """
+        if not pool:
+            return None
+
+        buckets: Dict[QuestionDifficulty, List[Tuple[GeneratedQuestionItem, float]]] = {
+            QuestionDifficulty.EASY: [],
+            QuestionDifficulty.MEDIUM: [],
+            QuestionDifficulty.HARD: [],
+        }
+        for q, score in pool:
+            buckets[q.difficulty].append((q, score))
+
+        for tier in buckets:
+            buckets[tier].sort(key=lambda pair: pair[1], reverse=True)
+
+        chosen_size: Optional[int] = None
+        chosen_quota: Optional[Dict[QuestionDifficulty, int]] = None
+        for candidate_size in sorted(allowed_sizes, reverse=True):
+            quota = self.quota_for_size(candidate_size)
+            if all(len(buckets[t]) >= quota[t] for t in quota):
+                chosen_size = candidate_size
+                chosen_quota = quota
+                break
+
+        if chosen_size is None or chosen_quota is None:
+            return None
+
+        # Within each tier, prefer diverse source chunks when grounding scores are close
+        page_by_id = {c.id: (c.page_number or 10**9) for c in active_chunks}
+        ordered: List[GeneratedQuestionItem] = []
+        used_primary_chunks: Set[int] = set()
+
+        for tier in (QuestionDifficulty.EASY, QuestionDifficulty.MEDIUM, QuestionDifficulty.HARD):
+            needed_k = chosen_quota[tier]
+            candidates = list(buckets[tier])
+            picked: List[GeneratedQuestionItem] = []
+
+            # Pass 1: pick items whose primary source chunk hasn't been over-used yet
+            deferred: List[GeneratedQuestionItem] = []
+            for q, _ in candidates:
+                if len(picked) >= needed_k:
+                    break
+                primary_cid = q.source_chunk_ids[0] if q.source_chunk_ids else -1
+                if primary_cid != -1 and primary_cid in used_primary_chunks:
+                    deferred.append(q)
+                else:
+                    picked.append(q)
+                    if primary_cid != -1:
+                        used_primary_chunks.add(primary_cid)
+
+            for q in deferred:
+                if len(picked) >= needed_k:
+                    break
+                picked.append(q)
+
+            picked.sort(
+                key=lambda q: min((page_by_id.get(cid, 10**9) for cid in q.source_chunk_ids), default=10**9)
+            )
+            ordered.extend(picked)
+
+        self._diversify_question_openers(ordered)
+        self._review_topic_competencies(ordered)
+        return ordered
+
+    @classmethod
+    def _build_topup_tier_plan(
+        cls,
+        missing_by_tier: Dict[QuestionDifficulty, int],
+        batch_limit: int,
+    ) -> Dict[str, int]:
+        """
+        Compute exact per-tier request counts for a top-up batch (max batch_limit).
+        Tiers with 0 deficit receive 0 requests (never asks for extra HARD when HARD is already full!).
+        Adds +1 buffer only on missing tiers if capacity allows.
+        """
+        plan = {
+            QuestionDifficulty.EASY: 0,
+            QuestionDifficulty.MEDIUM: 0,
+            QuestionDifficulty.HARD: 0,
+        }
+        total_missing = sum(max(0, v) for v in missing_by_tier.values())
+        if total_missing <= 0:
+            return {"easy": 0, "medium": 0, "hard": 0}
+
+        remaining_cap = batch_limit
+        # Priority order: fill largest deficits first (breaking ties EASY -> MEDIUM -> HARD)
+        tier_priority = sorted(
+            (QuestionDifficulty.EASY, QuestionDifficulty.MEDIUM, QuestionDifficulty.HARD),
+            key=lambda t: (
+                -missing_by_tier.get(t, 0),
+                0 if t == QuestionDifficulty.EASY else (1 if t == QuestionDifficulty.MEDIUM else 2),
+            ),
+        )
+        for t in tier_priority:
+            need = max(0, missing_by_tier.get(t, 0))
+            if need <= 0 or remaining_cap <= 0:
+                continue
+            take = min(need, remaining_cap)
+            plan[t] = take
+            remaining_cap -= take
+
+        # If batch capacity remains (e.g. only 1-2 questions missing), add +1 buffer ONLY to tiers that actually had a deficit
+        if remaining_cap > 0:
+            for t in tier_priority:
+                if remaining_cap <= 0:
+                    break
+                if missing_by_tier.get(t, 0) > 0:
+                    plan[t] += 1
+                    remaining_cap -= 1
+
+        return {
+            "easy": plan[QuestionDifficulty.EASY],
+            "medium": plan[QuestionDifficulty.MEDIUM],
+            "hard": plan[QuestionDifficulty.HARD],
+        }
 
     def generate_questions_for_project(
         self,
@@ -150,10 +423,11 @@ class QuestionGeneratorService:
         allow_fallback: bool = False,
     ) -> GeneratedQuestionSet:
         """
-        Generates 12-15 evidence-grounded defense questions for a thesis project using
-        structured Ollama outputs, resilient micro-batches, spoken-aloud auditing, and
-        embedding-based verification. Never silently substitutes generic templates unless
-        allow_fallback=True is explicitly requested.
+        Generates evidence-grounded defense questions for a thesis project.
+        Standard flow (target_count >= 12) strictly requires at least MIN_QUESTIONS (12)
+        valid, grounded, non-duplicate questions satisfying exact tier quotas (12..15),
+        topping up missing tiers up to MAX_TOPUP_ROUNDS without ever silently lowering
+        the minimum to chunk count or substituting generic templates.
         """
         generation_id = uuid.uuid4().hex[:12]
         t_start = time.monotonic()
@@ -183,28 +457,141 @@ class QuestionGeneratorService:
             except Exception as e:
                 logger.warning(f"Error parsing profile JSON for project {project_id}: {e}")
 
-        # 3. Select representative chunks spanning the whole document and plan micro-batches
+        # 3. Decouple session minimum/target from substantive chunk count (Section 5.1)
         substantive_chunks = self._get_substantive_chunks(active_chunks)
-        is_full_thesis = len(substantive_chunks) >= 12 and target_count >= 12
-        effective_target = min(target_count, max(4, len(substantive_chunks)))
-        # Request 12-14 candidates on a full thesis (e.g. 5+5+4 or 4+4+4) so 1-2 drops still yield ~12 grounded questions
-        round1_target = min(14, max(effective_target + 2, 12)) if is_full_thesis else effective_target
-        max_final_count = min(15, max(effective_target, 14)) if is_full_thesis else effective_target
+        is_standard_session = target_count >= self.MIN_QUESTIONS
+
+        if allow_fallback:
+            # Explicit general fallback mode only (never used implicitly for standard personalized sessions)
+            fb_target = min(target_count, max(4, len(substantive_chunks)))
+            fb_samples = self._select_representative_chunks(
+                active_chunks, max_chunks=min(15, max(fb_target, 12)), vary_selection=False
+            )
+            fallback_raw = self._build_heuristic_questions(
+                project=project,
+                profile_data=profile_data,
+                chunks=fb_samples,
+                target_count=fb_target,
+            )
+            questions = self._audit_and_refine_spoken_questions(
+                project=project,
+                questions=fallback_raw,
+                active_chunks=active_chunks,
+                allow_llm_rewrite=False,
+            )
+            for idx_q, q in enumerate(questions, start=1):
+                q.difficulty = self._classify_cognitive_difficulty(
+                    q.question_text, q.expected_answer_outline
+                )
+            rank = {
+                QuestionDifficulty.EASY: 0,
+                QuestionDifficulty.MEDIUM: 1,
+                QuestionDifficulty.HARD: 2,
+            }
+            questions.sort(key=lambda item: rank.get(item.difficulty, 1))
+            for idx_q, q in enumerate(questions, start=1):
+                q.order_index = idx_q
+            e_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.EASY)
+            m_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.MEDIUM)
+            h_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.HARD)
+            self._last_generation_report = {
+                "generation_id": generation_id,
+                "project_id": project_id,
+                "requested_questions": target_count,
+                "substantive_chunk_count": len(substantive_chunks),
+                "final_questions": len(questions),
+                "tier_counts": {"easy": e_cnt, "medium": m_cnt, "hard": h_cnt},
+                "status": "fallback",
+                "fallback_used": True,
+                "stop_reason": "explicit_fallback",
+                "generation_seconds": round(time.monotonic() - t_start, 2),
+            }
+            return GeneratedQuestionSet(
+                project_id=project_id,
+                questions=questions,
+                total_questions=len(questions),
+                easy_count=e_cnt,
+                medium_count=m_cnt,
+                hard_count=h_cnt,
+            )
+
+        if is_standard_session:
+            min_required = target_count
+            if target_count == self.MIN_QUESTIONS:
+                initial_goal = self.TARGET_QUESTIONS  # 14 (5 + 5 + 4)
+                allowed_sizes = [15, 14, 13, 12]
+            elif target_count <= self.MAX_QUESTIONS:
+                initial_goal = min(self.MAX_QUESTIONS, target_count + 1)
+                allowed_sizes = list(range(self.MAX_QUESTIONS, target_count - 1, -1))
+            else:
+                # Respect explicit 16..20 requests without silently clamping to 15
+                initial_goal = target_count
+                allowed_sizes = [target_count]
+        else:
+            # Specialized sub-12 internal/custom request
+            min_required = target_count
+            initial_goal = target_count
+            allowed_sizes = [target_count]
+
+        # Early check for blatantly empty/TOC-only documents with almost zero substantive content
+        total_substantive_chars = sum(len((c.text or "").strip()) for c in substantive_chunks)
+        if is_standard_session and (not substantive_chunks or total_substantive_chars < 220):
+            min_q = self.quota_for_size(min_required)
+            missing_init = {
+                "easy": min_q[QuestionDifficulty.EASY],
+                "medium": min_q[QuestionDifficulty.MEDIUM],
+                "hard": min_q[QuestionDifficulty.HARD],
+            }
+            msg = (
+                "Tài liệu hiện tại quá ngắn hoặc chưa có đủ nội dung chuyên môn (ngoài mục lục/trang bìa) "
+                f"để sinh tối thiểu {min_required} câu hỏi có căn cứ. Vui lòng tải lên báo cáo đầy đủ hơn."
+            )
+            self._last_generation_report = {
+                "generation_id": generation_id,
+                "project_id": project_id,
+                "requested_questions": target_count,
+                "minimum_required": min_required,
+                "substantive_chunk_count": len(substantive_chunks),
+                "final_questions": 0,
+                "status": "failed",
+                "fallback_used": False,
+                "stop_reason": "insufficient_document_substance",
+                "generation_seconds": round(time.monotonic() - t_start, 2),
+            }
+            raise QuestionGenerationError(
+                message=msg,
+                error_code="insufficient_document_substance",
+                status_code=422,
+                generation_id=generation_id,
+                minimum=min_required,
+                verified=0,
+                tier_counts={"easy": 0, "medium": 0, "hard": 0},
+                missing_by_tier=missing_init,
+            )
+
         sample_chunks = self._select_representative_chunks(
             active_chunks,
-            max_chunks=min(15, max(round1_target, 12)),
-            vary_selection=is_full_thesis,
+            max_chunks=min(15, max(initial_goal, 12)),
+            vary_selection=(len(substantive_chunks) >= 14),
         )
-        planned_batches = self._plan_micro_batches(sample_chunks, round1_target, is_full_thesis)
+        planned_batches = self._plan_initial_batches(sample_chunks, initial_goal)
+
+        doc_sig = self._compute_doc_signature(active_chunks)
+        cache_key = (int(project.student_id or 0), int(project_id), doc_sig)
+        preserved_seed = self._load_preserved_pool(cache_key)
 
         run_metrics: Dict[str, Any] = {
             "generation_id": generation_id,
             "project_id": project_id,
             "model": self.model,
             "requested_questions": target_count,
-            "effective_target": effective_target,
-            "batch_sizes": [b_target for _, b_target in planned_batches],
+            "minimum_required": min_required,
+            "effective_target": initial_goal,
+            "substantive_chunk_count": len(substantive_chunks),
+            "reused_preserved_candidates": len(preserved_seed),
+            "batch_sizes": [b_target for _, b_target, _ in planned_batches],
             "batches": [],
+            "topup_rounds": [],
             "parsed_items": 0,
             "passed_item_validation": 0,
             "passed_spoken_audit": 0,
@@ -212,235 +599,360 @@ class QuestionGeneratorService:
             "after_deduplication": 0,
             "final_questions": 0,
             "drop_reasons": {},
+            "stop_reason": "",
             "status": "running",
             "fallback_used": False,
         }
-        self._active_run_metrics = run_metrics
+        metrics_token = _run_metrics_var.set(run_metrics)
 
-        def _emit_summary(status_label: str, fallback_used: bool = False, error_detail: Optional[str] = None) -> None:
+        # Bounded CPU wall-clock & LLM call budget (prevents runaway nested retries)
+        max_wall_seconds = max(45.0, self.timeout * 1.4)
+        max_total_batches = len(planned_batches) + self.MAX_TOPUP_ROUNDS + 1
+        batches_executed = 0
+
+        def _emit_summary(status_label: str, stop_reason: str, error_detail: Optional[str] = None) -> None:
             run_metrics["status"] = status_label
-            run_metrics["fallback_used"] = fallback_used
+            run_metrics["stop_reason"] = stop_reason
+            run_metrics["fallback_used"] = False
             run_metrics["generation_seconds"] = round(time.monotonic() - t_start, 2)
             if error_detail:
                 run_metrics["error"] = error_detail
             self._last_generation_report = dict(run_metrics)
             logger.info("question_generation_summary %s", json.dumps(run_metrics, ensure_ascii=False))
 
+        def _validate_and_merge_pool(
+            existing_pool: List[Tuple[GeneratedQuestionItem, float]],
+            new_raw: List[GeneratedQuestionItem],
+        ) -> Tuple[List[Tuple[GeneratedQuestionItem, float]], int]:
+            if not new_raw:
+                return existing_pool, 0
+            run_metrics["passed_item_validation"] += len(new_raw)
+            audited = self._audit_and_refine_spoken_questions(
+                project=project,
+                questions=new_raw,
+                active_chunks=active_chunks,
+                allow_llm_rewrite=True,
+            )
+            run_metrics["passed_spoken_audit"] += len(audited)
+            grounded = self._verify_and_reground_questions(
+                db=db,
+                project=project,
+                questions=audited,
+                active_chunks=active_chunks,
+            )
+            run_metrics["passed_grounding"] += len(grounded)
+            for q_obj, _ in grounded:
+                q_obj.difficulty = self._classify_cognitive_difficulty(
+                    q_obj.question_text,
+                    q_obj.expected_answer_outline,
+                    initial_difficulty=q_obj.difficulty,
+                )
+            prev_len = len(existing_pool)
+            merged = self._deduplicate_by_answer_equivalence(existing_pool + grounded)
+            run_metrics["after_deduplication"] = len(merged)
+            return merged, max(0, len(merged) - prev_len)
+
         try:
-            # 4. Round 1: Generate questions across resilient micro-batches (each batch maps S1..Sk -> real chunk_id immediately)
-            raw_questions: List[GeneratedQuestionItem] = []
+            pool: List[Tuple[GeneratedQuestionItem, float]] = list(preserved_seed)
+            for q_seed, _ in pool:
+                q_seed.difficulty = self._classify_cognitive_difficulty(
+                    q_seed.question_text,
+                    q_seed.expected_answer_outline,
+                    initial_difficulty=q_seed.difficulty,
+                )
+
+            # If preserved candidates from a recent partial attempt already leave only a small deficit,
+            # skip repeating all 3 initial batches and let the targeted top-up loop finish the missing tiers!
             ollama_transport_failures = 0
+            total_batch_calls = 0
             last_transport_err: Optional[Exception] = None
 
-            for b_idx, (batch_chunks, batch_target) in enumerate(planned_batches):
-                batch_ok = False
-                for b_retry in range(2):
+            if len(pool) < max(4, min_required // 2):
+                raw_round0: List[GeneratedQuestionItem] = [q for q, _ in pool]
+                round0_new: List[GeneratedQuestionItem] = []
+
+                for b_idx, (batch_chunks, batch_target, batch_plan) in enumerate(planned_batches):
+                    if (time.monotonic() - t_start) >= max_wall_seconds:
+                        break
+                    total_batch_calls += 1
+                    batches_executed += 1
+                    plan_tok = _batch_tier_plan_var.set({**batch_plan, "round_index": 0, "batch_id": b_idx + 1})
                     try:
                         batch_items = self._call_ollama_generate_questions(
                             project=project,
                             profile_data=profile_data,
                             chunks=batch_chunks,
                             target_count=batch_target,
-                            existing_questions=raw_questions if raw_questions else None,
+                            existing_questions=raw_round0 if raw_round0 else None,
                         )
                         if batch_items:
-                            raw_questions.extend(batch_items)
-                            batch_ok = True
-                            break
-                        if b_retry == 0 and len(planned_batches) > 1:
-                            logger.warning(
-                                f"[{generation_id}] Batch {b_idx + 1}/{len(planned_batches)} returned 0 items; retrying batch once."
-                            )
-                        else:
-                            break
+                            round0_new.extend(batch_items)
+                            raw_round0.extend(batch_items)
                     except Exception as e:
                         logger.warning(
-                            f"[{generation_id}] Batch {b_idx + 1}/{len(planned_batches)} attempt {b_retry + 1} failed: {type(e).__name__}: {e}"
+                            f"[{generation_id}] Initial batch {b_idx + 1}/{len(planned_batches)} failed: {type(e).__name__}: {e}"
                         )
                         if self._is_ollama_transport_error(e):
+                            ollama_transport_failures += 1
                             last_transport_err = e
-                            # Don't waste another full timeout cycle on hard connection refusal
-                            if isinstance(e, httpx.ConnectError):
+                            if isinstance(e, httpx.ConnectError) and ollama_transport_failures >= 2:
                                 break
-                        else:
-                            break
-                if not batch_ok and last_transport_err is not None:
-                    ollama_transport_failures += 1
+                    finally:
+                        _batch_tier_plan_var.reset(plan_tok)
 
-            run_metrics["passed_item_validation"] = len(raw_questions)
+                pool, _ = _validate_and_merge_pool(pool, round0_new)
 
-            # 5. Audit spoken-aloud quality (rewriting salvageable flaws via source text), verify premises & re-ground
-            audited_questions = self._audit_and_refine_spoken_questions(
-                project=project,
-                questions=raw_questions,
-                active_chunks=active_chunks,
-                allow_llm_rewrite=True,
-            )
-            run_metrics["passed_spoken_audit"] = len(audited_questions)
-
-            verified_scored = self._verify_and_reground_questions(
-                db=db,
-                project=project,
-                questions=audited_questions,
-                active_chunks=active_chunks,
-            )
-            run_metrics["passed_grounding"] = len(verified_scored)
-
-            deduped_scored = self._deduplicate_by_answer_equivalence(verified_scored)
-            run_metrics["after_deduplication"] = len(deduped_scored)
-
-            # 6. Targeted top-up (max 1 extra compact batch) if short of target OR lacking HARD questions on a full thesis
-            for q_item, _ in deduped_scored:
-                q_item.difficulty = self._classify_cognitive_difficulty(
-                    q_item.question_text, q_item.expected_answer_outline
+            # Fast fail with 503 if Ollama refused / timed out on every initial batch and pool is empty
+            if not pool and total_batch_calls > 0 and ollama_transport_failures >= total_batch_calls and last_transport_err is not None:
+                msg = (
+                    "Dịch vụ AI local (Ollama) đang gián đoạn hoặc phản hồi quá chậm. "
+                    "Tài liệu đồ án của bạn vẫn được giữ nguyên — hãy kiểm tra Ollama và bấm Thử lại."
                 )
-            hard_now = sum(1 for q_item, _ in deduped_scored if q_item.difficulty == QuestionDifficulty.HARD)
-            min_hard_goal = max(2, round(effective_target * 0.25)) if is_full_thesis else 1
-            topup_count_goal = effective_target if is_full_thesis else max(6, round(effective_target * 0.67))
-            needs_topup = (
-                0 < len(deduped_scored)
-                and len(substantive_chunks) >= effective_target
-                and (len(deduped_scored) < topup_count_goal or (is_full_thesis and hard_now < min_hard_goal))
-            )
-            if needs_topup:
-                covered_chunk_ids = {
-                    cid for q, _ in deduped_scored for cid in q.source_chunk_ids
+                _emit_summary("failed", stop_reason="ollama_unavailable", error_detail=f"ollama_unavailable:{type(last_transport_err).__name__}")
+                raise QuestionGenerationError(
+                    message=msg,
+                    error_code="ollama_unavailable",
+                    status_code=503,
+                    generation_id=generation_id,
+                    minimum=min_required,
+                    verified=0,
+                )
+
+            # 5. Multi-round tier-aware top-up loop (Section 5.3: up to MAX_TOPUP_ROUNDS = 3)
+            max_topup = self.MAX_TOPUP_ROUNDS if is_standard_session else 1
+            stalled_rounds = 0
+            used_topup_chunk_Windows: Set[Tuple[int, ...]] = set()
+            stop_reason = "max_topup_rounds_reached"
+
+            for round_idx in range(max_topup + 1):
+                selected = self._select_valid_set(pool, allowed_sizes, active_chunks)
+                if selected is not None:
+                    stop_reason = "quota_satisfied"
+                    # Clear preserved cache once a complete session succeeds
+                    self._preserved_candidates.pop(cache_key, None)
+                    for idx_q, q in enumerate(selected, start=1):
+                        q.order_index = idx_q
+                    easy_cnt = sum(1 for q in selected if q.difficulty == QuestionDifficulty.EASY)
+                    med_cnt = sum(1 for q in selected if q.difficulty == QuestionDifficulty.MEDIUM)
+                    hard_cnt = sum(1 for q in selected if q.difficulty == QuestionDifficulty.HARD)
+                    run_metrics["final_questions"] = len(selected)
+                    run_metrics["tier_counts"] = {"easy": easy_cnt, "medium": med_cnt, "hard": hard_cnt}
+                    _emit_summary("completed", stop_reason=stop_reason)
+                    return GeneratedQuestionSet(
+                        project_id=project_id,
+                        questions=selected,
+                        total_questions=len(selected),
+                        easy_count=easy_cnt,
+                        medium_count=med_cnt,
+                        hard_count=hard_cnt,
+                    )
+
+                if round_idx == max_topup:
+                    stop_reason = "max_topup_rounds_reached"
+                    break
+                if (time.monotonic() - t_start) >= max_wall_seconds:
+                    stop_reason = "wall_time_budget_exhausted"
+                    break
+                if batches_executed >= max_total_batches:
+                    stop_reason = "batch_call_budget_exhausted"
+                    break
+
+                min_quota = self.quota_for_size(min_required)
+                cur_tier_counts = self._count_pool_by_tier(pool)
+                missing_by_tier = {
+                    t: max(0, min_quota[t] - cur_tier_counts.get(t, 0))
+                    for t in (QuestionDifficulty.EASY, QuestionDifficulty.MEDIUM, QuestionDifficulty.HARD)
                 }
+                tier_plan = self._build_topup_tier_plan(missing_by_tier, self.BATCH_SIZE)
+                needed_batch = sum(tier_plan.values())
+                if needed_batch <= 0:
+                    stop_reason = "no_tier_deficit"
+                    break
+
+                # Select chunks for this top-up round: uncovered sections first, or rotated rich chunks on compact docs (T07)
+                covered_chunk_ids = {cid for q, _ in pool for cid in q.source_chunk_ids}
                 covered_pages = {
                     c.page_number
                     for c in active_chunks
                     if c.id in covered_chunk_ids and c.page_number is not None
                 }
-                count_deficit = max(0, effective_target - len(deduped_scored))
-                hard_deficit = max(0, min_hard_goal - hard_now) if is_full_thesis else 0
-                needed = max(2, min(5, max(count_deficit, hard_deficit + 1)))
-                uncovered_chunks = self._select_uncovered_chunks(
+                topup_chunks = self._select_uncovered_chunks(
                     substantive_chunks=substantive_chunks,
                     covered_chunk_ids=covered_chunk_ids,
                     covered_pages=covered_pages,
-                    max_chunks=min(7, needed + 2),
+                    max_chunks=min(7, needed_batch + 2),
                 )
-                if len(uncovered_chunks) < 2 and len(substantive_chunks) >= 4:
-                    uncovered_chunks = [
-                        c for c in substantive_chunks if c.id not in covered_chunk_ids
-                    ][: min(6, needed + 2)] or sample_chunks[-min(5, len(sample_chunks)) :]
-                if len(uncovered_chunks) >= 2:
-                    try:
-                        extra_raw = self._call_ollama_generate_questions(
-                            project=project,
-                            profile_data=profile_data,
-                            chunks=uncovered_chunks,
-                            target_count=needed,
-                            existing_questions=[q for q, _ in deduped_scored],
-                        )
-                        if extra_raw:
-                            run_metrics["passed_item_validation"] += len(extra_raw)
-                            extra_audited = self._audit_and_refine_spoken_questions(
-                                project=project,
-                                questions=extra_raw,
-                                active_chunks=active_chunks,
-                                allow_llm_rewrite=True,
-                            )
-                            run_metrics["passed_spoken_audit"] += len(extra_audited)
-                            extra_verified = self._verify_and_reground_questions(
-                                db=db,
-                                project=project,
-                                questions=extra_audited,
-                                active_chunks=active_chunks,
-                            )
-                            run_metrics["passed_grounding"] += len(extra_verified)
-                            deduped_scored = self._deduplicate_by_answer_equivalence(
-                                deduped_scored + extra_verified
-                            )
-                            run_metrics["after_deduplication"] = len(deduped_scored)
-                    except Exception as topup_err:
-                        logger.warning(f"[{generation_id}] Uncovered-section top-up skipped due to error: {topup_err}")
-
-            # 7. Truthful handling when 0 verified LLM questions survived (P0.3)
-            if not deduped_scored:
-                if not allow_fallback:
-                    if ollama_transport_failures >= len(planned_batches) and last_transport_err is not None:
-                        msg = (
-                            "Dịch vụ AI local (Ollama) đang gián đoạn hoặc phản hồi quá chậm. "
-                            "Tài liệu đồ án của bạn vẫn được giữ nguyên — hãy kiểm tra Ollama và bấm Thử lại."
-                        )
-                        _emit_summary("failed", fallback_used=False, error_detail=f"ollama_unavailable:{type(last_transport_err).__name__}")
-                        raise QuestionGenerationError(
-                            message=msg,
-                            error_code="ollama_unavailable",
-                            status_code=503,
-                            generation_id=generation_id,
-                        )
-                    msg = (
-                        "Hệ thống chưa tạo được câu hỏi đạt chuẩn căn cứ từ tài liệu trong lượt này "
-                        f"(mã phiên sinh: {generation_id}). Tài liệu của bạn vẫn được giữ nguyên — vui lòng bấm Thử lại."
+                if len(topup_chunks) < 2 and substantive_chunks:
+                    # Rich compact document: rotate across highest-askability chunks not used together in the exact same window
+                    ranked_rich = sorted(
+                        substantive_chunks,
+                        key=lambda c: (
+                            0 if c.id in covered_chunk_ids else 1,
+                            self._score_chunk_askability(c),
+                            len(c.text or ""),
+                        ),
+                        reverse=True,
                     )
-                    _emit_summary("failed", fallback_used=False, error_detail="no_verified_questions")
-                    raise QuestionGenerationError(
-                        message=msg,
-                        error_code="generation_empty",
-                        status_code=422,
-                        generation_id=generation_id,
+                    win_size = min(len(ranked_rich), max(2, min(6, needed_batch + 1)))
+                    offset = (round_idx * 2) % max(1, len(ranked_rich))
+                    rotated = (ranked_rich[offset:] + ranked_rich[:offset])[:win_size]
+                    topup_chunks = sorted(
+                        rotated,
+                        key=lambda c: (c.page_number or 10**9, c.chunk_index or 10**9, c.id),
                     )
 
-                logger.info(
-                    f"[{generation_id}] Explicit fallback mode enabled for project #{project_id}; building general defense questions."
-                )
-                fallback_raw = self._build_heuristic_questions(
-                    project=project,
-                    profile_data=profile_data,
-                    chunks=sample_chunks,
-                    target_count=effective_target,
-                )
-                questions = self._audit_and_refine_spoken_questions(
-                    project=project,
-                    questions=fallback_raw,
-                    active_chunks=active_chunks,
-                    allow_llm_rewrite=False,
-                )
-                for q in questions:
-                    q.difficulty = self._classify_cognitive_difficulty(
-                        q.question_text, q.expected_answer_outline
-                    )
-                rank = {
-                    QuestionDifficulty.EASY: 0,
-                    QuestionDifficulty.MEDIUM: 1,
-                    QuestionDifficulty.HARD: 2,
+                if not topup_chunks:
+                    stop_reason = "no_available_chunks"
+                    break
+
+                win_sig = tuple(c.id for c in topup_chunks)
+                if stalled_rounds >= 1 and win_sig in used_topup_chunk_Windows and len(substantive_chunks) <= len(topup_chunks):
+                    stop_reason = "no_progress_exhausted_sources"
+                    break
+                used_topup_chunk_Windows.add(win_sig)
+
+                deficit_before_str = {
+                    "easy": missing_by_tier[QuestionDifficulty.EASY],
+                    "medium": missing_by_tier[QuestionDifficulty.MEDIUM],
+                    "hard": missing_by_tier[QuestionDifficulty.HARD],
                 }
-                questions.sort(key=lambda item: rank.get(item.difficulty, 1))
-                final_status = "fallback"
-                used_fallback = True
-            else:
-                questions = self._finalize_verified_questions(
-                    scored_questions=deduped_scored,
-                    active_chunks=active_chunks,
-                    target_count=max_final_count,
+                batches_executed += 1
+                plan_tok = _batch_tier_plan_var.set(
+                    {**tier_plan, "round_index": round_idx + 1, "batch_id": batches_executed}
                 )
-                final_status = "completed" if len(questions) >= effective_target else "partial"
-                used_fallback = False
+                new_unique = 0
+                topup_err_str: Optional[str] = None
+                try:
+                    extra_raw = self._call_ollama_generate_questions(
+                        project=project,
+                        profile_data=profile_data,
+                        chunks=topup_chunks,
+                        target_count=needed_batch,
+                        existing_questions=[q for q, _ in pool] if pool else None,
+                    )
+                    pool, new_unique = _validate_and_merge_pool(pool, extra_raw)
+                except Exception as topup_err:
+                    topup_err_str = f"{type(topup_err).__name__}: {str(topup_err)[:140]}"
+                    logger.warning(f"[{generation_id}] Top-up round {round_idx + 1} error: {topup_err}")
+                    if isinstance(topup_err, httpx.ConnectError):
+                        last_transport_err = topup_err
+                        stop_reason = "ollama_unavailable"
+                        break
+                finally:
+                    _batch_tier_plan_var.reset(plan_tok)
 
-            # 8. Re-index orders contiguously and compile statistics
-            for idx, q in enumerate(questions, start=1):
-                q.order_index = idx
+                after_counts = self._count_pool_by_tier(pool)
+                after_counts_str = {
+                    "easy": after_counts[QuestionDifficulty.EASY],
+                    "medium": after_counts[QuestionDifficulty.MEDIUM],
+                    "hard": after_counts[QuestionDifficulty.HARD],
+                }
+                run_metrics["topup_rounds"].append(
+                    {
+                        "round_index": round_idx + 1,
+                        "requested_plan": tier_plan,
+                        "tier_deficit_before": deficit_before_str,
+                        "new_unique_valid": new_unique,
+                        "tier_counts_after": after_counts_str,
+                        "pool_size_after": len(pool),
+                        **({"error": topup_err_str} if topup_err_str else {}),
+                    }
+                )
 
-            easy_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.EASY)
-            med_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.MEDIUM)
-            hard_cnt = sum(1 for q in questions if q.difficulty == QuestionDifficulty.HARD)
+                if new_unique == 0:
+                    stalled_rounds += 1
+                    if stalled_rounds >= 2:
+                        stop_reason = "no_progress"
+                        break
+                else:
+                    stalled_rounds = 0
 
-            run_metrics["final_questions"] = len(questions)
-            run_metrics["tier_counts"] = {"easy": easy_cnt, "medium": med_cnt, "hard": hard_cnt}
-            _emit_summary(final_status, fallback_used=used_fallback)
+            # 6. Exhausted budget without meeting full session contract -> preserve valid candidates & raise structured error
+            if pool:
+                self._save_preserved_pool(cache_key, pool)
 
-            return GeneratedQuestionSet(
-                project_id=project_id,
-                questions=questions,
-                total_questions=len(questions),
-                easy_count=easy_cnt,
-                medium_count=med_cnt,
-                hard_count=hard_cnt,
+            final_tier_counts_enum = self._count_pool_by_tier(pool)
+            tier_counts_out = {
+                "easy": final_tier_counts_enum[QuestionDifficulty.EASY],
+                "medium": final_tier_counts_enum[QuestionDifficulty.MEDIUM],
+                "hard": final_tier_counts_enum[QuestionDifficulty.HARD],
+            }
+            min_quota = self.quota_for_size(min_required)
+            missing_out = {
+                "easy": max(0, min_quota[QuestionDifficulty.EASY] - tier_counts_out["easy"]),
+                "medium": max(0, min_quota[QuestionDifficulty.MEDIUM] - tier_counts_out["medium"]),
+                "hard": max(0, min_quota[QuestionDifficulty.HARD] - tier_counts_out["hard"]),
+            }
+            run_metrics["final_questions"] = len(pool)
+            run_metrics["tier_counts"] = tier_counts_out
+            run_metrics["missing_by_tier"] = missing_out
+
+            if not pool and stop_reason == "ollama_unavailable" and last_transport_err is not None:
+                msg = (
+                    "Dịch vụ AI local (Ollama) đang gián đoạn hoặc phản hồi quá chậm. "
+                    "Tài liệu đồ án của bạn vẫn được giữ nguyên — hãy kiểm tra Ollama và bấm Thử lại."
+                )
+                _emit_summary("failed", stop_reason="ollama_unavailable", error_detail=str(last_transport_err)[:160])
+                raise QuestionGenerationError(
+                    message=msg,
+                    error_code="ollama_unavailable",
+                    status_code=503,
+                    generation_id=generation_id,
+                    minimum=min_required,
+                    verified=0,
+                    tier_counts=tier_counts_out,
+                    missing_by_tier=missing_out,
+                )
+
+            if not pool:
+                msg = (
+                    "Hệ thống chưa tạo được câu hỏi đạt chuẩn căn cứ từ tài liệu trong lượt này "
+                    f"(mã phiên sinh: {generation_id}). Tài liệu của bạn vẫn được giữ nguyên — vui lòng bấm Thử lại."
+                )
+                _emit_summary("failed", stop_reason=stop_reason, error_detail="generation_empty")
+                raise QuestionGenerationError(
+                    message=msg,
+                    error_code="generation_empty",
+                    status_code=422,
+                    generation_id=generation_id,
+                    minimum=min_required,
+                    verified=0,
+                    tier_counts=tier_counts_out,
+                    missing_by_tier=missing_out,
+                )
+
+            if len(pool) >= min_required:
+                err_code = "insufficient_difficulty_coverage"
+                missing_desc = ", ".join(
+                    f"{cnt} câu {lbl}"
+                    for k, lbl in (("easy", "Dễ"), ("medium", "Trung bình"), ("hard", "Khó"))
+                    if (cnt := missing_out[k]) > 0
+                )
+                msg = (
+                    f"Đã có {len(pool)} câu hợp lệ nhưng phân bố độ khó chưa đạt chuẩn (còn thiếu {missing_desc}). "
+                    "Các câu hợp lệ đã được giữ tạm — bạn có thể bấm Thử lại để sinh bổ sung phần còn thiếu."
+                )
+            else:
+                err_code = "insufficient_verified_questions"
+                msg = (
+                    f"Đã có {len(pool)}/{min_required} câu đạt chuẩn căn cứ "
+                    f"(Dễ: {tier_counts_out['easy']}, Trung bình: {tier_counts_out['medium']}, Khó: {tier_counts_out['hard']}). "
+                    "Các câu hợp lệ đã được giữ tạm — bạn hãy bấm Thử lại để sinh bổ sung đủ bộ câu hỏi."
+                )
+
+            _emit_summary("failed", stop_reason=stop_reason, error_detail=err_code)
+            raise QuestionGenerationError(
+                message=msg,
+                error_code=err_code,
+                status_code=422,
+                generation_id=generation_id,
+                minimum=min_required,
+                verified=len(pool),
+                tier_counts=tier_counts_out,
+                missing_by_tier=missing_out,
             )
         finally:
-            self._active_run_metrics = None
+            _run_metrics_var.reset(metrics_token)
 
     def _is_non_substantive_chunk(self, chunk: DocumentChunk) -> bool:
         """
@@ -720,53 +1232,41 @@ class QuestionGeneratorService:
         existing_questions: Optional[List[GeneratedQuestionItem]] = None,
     ) -> List[GeneratedQuestionItem]:
         """Query local Ollama LLM to produce structured, evidence-grounded question JSON."""
-        easy_target = max(1, round(target_count * 0.25))
-        hard_target = max(1, round(target_count * 0.33))
-        medium_target = max(1, target_count - easy_target - hard_target)
+        active_plan = _batch_tier_plan_var.get()
+        if active_plan is not None:
+            easy_target = max(0, int(active_plan.get("easy", 0)))
+            medium_target = max(0, int(active_plan.get("medium", 0)))
+            hard_target = max(0, int(active_plan.get("hard", 0)))
+        else:
+            q_default = self.quota_for_size(target_count)
+            easy_target = q_default[QuestionDifficulty.EASY]
+            medium_target = q_default[QuestionDifficulty.MEDIUM]
+            hard_target = q_default[QuestionDifficulty.HARD]
 
         major_str = project.topic or "đào tạo Đại học"
         system_prompt = (
             f"Bạn là Giảng viên Phản biện trong Hội đồng Bảo vệ Đồ Án / Khóa Luận Tốt Nghiệp chuyên ngành {major_str}.\n"
-            f"Nhiệm vụ: Đọc các đoạn nội dung trích từ đồ án của sinh viên và đặt bộ câu hỏi vấn đáp trực tiếp (mục tiêu {target_count} câu) "
-            f"để sinh viên bảo vệ những lựa chọn, cơ chế, kết quả thực nghiệm và giới hạn thực tế trong công trình của mình.\n\n"
-            "NGUYÊN TẮC CỐT LÕI KHI ĐẶT CÂU HỎI VẤN ĐÁP (ĐỌC THÀNH TIẾNG TRƯỚC HỘI ĐỒNG):\n"
-            "1. HỎI ĐỂ BẢO VỆ ĐỒ ÁN, KHÔNG HỎI ĐỌC CHÉP LẠI VĂN BẢN:\n"
-            "   - Tránh các câu bắt sinh viên kể lại hoặc định nghĩa lại đoạn văn ('Mô tả công nghệ X và lợi ích của nó', 'Mô tả công thức 2.2', 'Trình bày kết quả kiểm thử').\n"
-            "   - Hãy chuyển sang câu hỏi lập luận:\n"
-            "     + Về khảo sát/bối cảnh: 'Qua khảo sát thực tế, phát hiện nào ảnh hưởng nhiều nhất đến thiết kế giải pháp của bạn và thể hiện cụ thể ở đâu?'\n"
-            "     + Về lựa chọn phương pháp/công cụ: 'Yêu cầu dữ liệu hoặc bài toán cụ thể nào khiến bạn quyết định chọn [phương pháp/công cụ X]? Hãy lấy một chức năng hoặc trường hợp cụ thể để giải thích?'\n"
-            "     + Về công thức/quy trình: 'Hãy lấy một trường hợp đầu vào cụ thể và giải thích cách cơ chế/phương pháp tính của bạn xử lý trường hợp đó?'\n"
-            "     + Về kết quả đo/mẫu khảo sát: 'Từ kết quả thử nghiệm/khảo sát hiện có, bạn có thể khẳng định chắc chắn kết luận nào và kết luận nào vẫn cần đo kiểm thêm?'\n"
-            "     + Về giả định/đánh đổi: 'Nếu [điều kiện biên/quy mô thay đổi], khâu nào chịu ảnh hưởng đầu tiên và bạn ưu tiên đánh đổi yếu tố nào?'\n"
-            "2. TIÊU CHUẨN ĐỌC THÀNH TIẾNG (CỰC KỲ QUAN TRỌNG):\n"
-            "   - Giảng viên đọc thẳng câu hỏi cho sinh viên nghe mà không cần mở tài liệu tra số hiệu.\n"
-            "   - TUYỆT ĐỐI CẤM viết mã nguồn ('S1', 'S2', 'chunk', '#123', 'đoạn trích'), cấm lấy tên mục làm chủ ngữ ('Mục Lý do chọn đề tài đã...', 'Mục 2 nói gì', 'Chương 1 trình bày gì'), cấm gọi số hiệu trơ trọi ('công thức 2.2', 'công thức tính điểm (2.2)', 'bảng 3.3', 'hình 2.1') mà không nêu nội dung của nó, và TUYỆT ĐỐI CẤM hỏi ngôi thứ ba ('tác giả đã...').\n"
-            "   - Luôn hỏi trực tiếp sinh viên bằng ngôi 'bạn', 100% tiếng Việt tự nhiên (tuyệt đối không dùng chữ Hán).\n"
-            "3. KHÔNG BỊA TIỀN ĐỀ & KHÔNG LẶP ĐÁP ÁN:\n"
-            "   - Chỉ dựa trên việc sinh viên thực sự đã làm trong các đoạn nguồn; nếu hỏi mở rộng vượt phạm vi đã làm, bắt buộc mở đầu bằng giả định ('Nếu...', 'Giả sử...').\n"
-            "   - Không đặt hai câu mà sinh viên có thể dùng cùng một câu trả lời.\n"
-            "4. Cấu trúc JSON trả về:\n"
-            "   - 'question_text': Lời hỏi trực tiếp, tự nhiên, đầy đủ ngữ cảnh khi nghe bằng tai, kết thúc bằng dấu '?'.\n"
-            "   - 'difficulty': 'easy' | 'medium' | 'hard'.\n"
-            "   - 'topic_competency': Danh từ chỉ chủ đề chuyên môn ngắn gọn 2-4 từ (ví dụ: 'Phạm vi đề tài', 'Cơ chế tính điểm', 'Lựa chọn PostgreSQL', 'Độ tin cậy kiểm thử') — KHÔNG ghi động từ hướng dẫn như 'Giải thích cơ chế...'.\n"
-            "   - 'expected_answer_outline': BẮT BUỘC 2-3 gạch đầu dòng (- Ý 1...\\n- Ý 2...) nêu luận điểm và bằng chứng sinh viên cần trình bày.\n"
-            "   - 'source_refs': Mảng mã đoạn nguồn tương ứng (ví dụ ['S1', 'S4']) — chỉ điền ở trường JSON này, TUYỆT ĐỐI không viết vào 'question_text'.\n"
-            "   - 'recommended_seconds': 120\n"
-            f"5. TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON có key 'questions' (mục tiêu {target_count} phần tử), KHÔNG viết chữ nào ngoài JSON.\n"
-            "Ví dụ định dạng JSON:\n"
-            "{\n"
-            '  "questions": [\n'
-            '    {\n'
-            '      "order_index": 1,\n'
-            '      "question_text": "Với trường hợp dữ liệu đầu vào bị thiếu thông tin phụ trợ, vì sao bạn chọn giải pháp xử lý qua dịch vụ bên ngoài thay vì tự xây dựng mô hình riêng?",\n'
-            '      "difficulty": "medium",\n'
-            '      "topic_competency": "Lựa chọn giải pháp xử lý",\n'
-            '      "expected_answer_outline": "- Phân tích giới hạn của nguồn dữ liệu ban đầu.\\n- Giải thích đánh đổi về chi phí, độ chính xác và thời gian phát triển khi dùng dịch vụ ngoài.",\n'
-            '      "source_refs": ["S3"],\n'
-            '      "recommended_seconds": 120\n'
-            '    }\n'
-            '  ]\n'
-            "}"
+            f"Nhiệm vụ: Đọc các đoạn nội dung trích từ tài liệu của sinh viên và đặt đúng {target_count} câu hỏi vấn đáp trực tiếp "
+            "bám sát đúng những gì sinh viên thực sự đã trình bày, lựa chọn, đo đạc hoặc giới hạn trong tài liệu.\n\n"
+            "NGUYÊN TẮC BẮT BUỘC:\n"
+            "1. PHÂN BẬC THAO TÁC TƯ DUY RÕ RÀNG (CHỈ ĐẶT ĐÚNG SỐ LƯỢNG TỪNG MỨC ĐƯỢC YÊU CẦU):\n"
+            "   - Mức 'easy' (Nhận biết & Tóm tắt): Yêu cầu sinh viên xác định, nêu rõ hoặc tóm tắt mục tiêu, đối tượng, phạm vi, quy trình chính hoặc kết quả đã nêu trực tiếp trong tài liệu. Không bắt giả định mở rộng hay phân tích đánh đổi ở câu 'easy'.\n"
+            "   - Mức 'medium' (Giải thích & Vận dụng): Yêu cầu sinh viên giải thích căn cứ lựa chọn phương pháp/công cụ, liên hệ dữ kiện trong bài với quyết định thực hiện, hoặc giải thích cách cơ chế trong đề tài xử lý một trường hợp cụ thể.\n"
+            "   - Mức 'hard' (Phản biện & Đánh giá): Yêu cầu sinh viên đánh giá giới hạn của bằng chứng/kết quả hiện có, bảo vệ sự đánh đổi giữa các phương án, hoặc phân tích tác động khi điều kiện áp dụng thay đổi.\n"
+            "2. BÁM CHẶT TÀI LIỆU RIÊNG CỦA ĐỀ TÀI (KHÔNG DÙNG KHUÔN MẪU CỐ ĐỊNH):\n"
+            "   - Không mặc định mọi đề tài đều có khảo sát, phần mềm, kiểm thử hiệu năng hay kế hoạch mở rộng; chỉ hỏi về nội dung thực sự xuất hiện trong các đoạn nguồn được cấp.\n"
+            "   - Mệnh đề khẳng định về việc sinh viên đã làm hoặc hạn chế đang gặp phải có căn cứ trực tiếp trong đoạn nguồn; chỉ phần mở rộng mới dùng giả định ('Nếu...', 'Giả sử...').\n"
+            "   - Không đặt hai câu có cùng nội dung trả lời.\n"
+            "3. TIÊU CHUẨN ĐỌC THÀNH TIẾNG TRƯỚC HỘI ĐỒNG:\n"
+            "   - Hỏi trực tiếp sinh viên bằng ngôi 'bạn', 100% tiếng Việt tự nhiên, kết thúc bằng dấu '?', tuyệt đối không dùng chữ Hán và không để sót dấu ngoặc vuông mẫu '[...]'.\n"
+            "   - TUYỆT ĐỐI CẤM viết mã đoạn nguồn ('S1', 'S2', 'chunk', '#123', 'đoạn trích'), cấm lấy tên mục làm chủ ngữ ('Mục ... đã', 'Chương 1 trình bày gì'), cấm gọi số hiệu bảng/hình/công thức đứng trơ trọi ('công thức 2.2', 'bảng 3.3') mà không nêu bản chất nội dung, và cấm hỏi ngôi thứ ba ('tác giả', 'sinh viên đã nói').\n"
+            "4. ĐỊNH DẠNG ĐẦU RA JSON (KHỚP SCHEMA):\n"
+            "   - Trả về duy nhất 1 đối tượng JSON có khóa 'questions' là mảng các phần tử, mỗi phần tử gồm:\n"
+            "     + 'question_text': chuỗi câu hỏi hoàn chỉnh.\n"
+            "     + 'difficulty': 'easy' | 'medium' | 'hard' (khớp đúng thao tác tư duy và số lượng yêu cầu).\n"
+            "     + 'topic_competency': cụm danh từ ngắn 2-4 từ chỉ chủ đề chuyên môn (không viết động từ hướng dẫn).\n"
+            "     + 'expected_answer_outline': mảng gồm 2 đến 3 chuỗi ngắn nêu các ý chính và bằng chứng cần có trong câu trả lời.\n"
+            "     + 'source_refs': mảng mã nguồn đã dùng như [\"S1\"] (chỉ đặt tại trường này, cấm đưa vào lời hỏi).\n"
         )
 
         # Context builder using clean S1..Sn aliases (hides internal DB chunk IDs completely)
@@ -801,30 +1301,39 @@ class QuestionGeneratorService:
                 f"- [{alias} | Trang {c.page_number}]: {sec_prefix}{preview}"
             )
 
-        if existing_questions:
-            cur_easy = sum(1 for eq in existing_questions if eq.difficulty == QuestionDifficulty.EASY)
-            cur_med = sum(1 for eq in existing_questions if eq.difficulty == QuestionDifficulty.MEDIUM)
-            cur_hard = sum(1 for eq in existing_questions if eq.difficulty == QuestionDifficulty.HARD)
-            want_hard = max(1, min(target_count, max(3 - cur_hard, round(target_count * 0.45))))
-            want_easy = max(0, min(target_count - want_hard, 3 - cur_easy))
-            want_med = max(0, target_count - want_hard - want_easy)
-            tier_req = (
-                f"Ưu tiên bổ sung khoảng {want_hard} câu 'hard' (hỏi về giới hạn bằng chứng thực nghiệm, kịch bản giả định 'Nếu...', đánh đổi kỹ thuật/nghiệp vụ hoặc xử lý rủi ro/ngoại lệ), "
-                f"{want_med} câu 'medium' và {want_easy} câu 'easy'. "
+        tier_parts: List[str] = []
+        if easy_target > 0:
+            tier_parts.append(
+                f"{easy_target} câu 'easy' (nhận biết, xác định, tóm tắt mục tiêu/phạm vi hoặc kết quả thực tế đã trình bày rõ trong đoạn trích)"
             )
+        if medium_target > 0:
+            tier_parts.append(
+                f"{medium_target} câu 'medium' (giải thích lý do lựa chọn giải pháp/phương pháp hoặc liên hệ dữ kiện với cách thực hiện)"
+            )
+        if hard_target > 0:
+            tier_parts.append(
+                f"{hard_target} câu 'hard' (phản biện giới hạn bằng chứng, bảo vệ đánh đổi hoặc xét tình huống mới)"
+            )
+        tier_req = (
+            "Phân bổ bắt buộc của lượt này: " + "; ".join(tier_parts) + ". "
+            if tier_parts
+            else ""
+        )
+
+        if existing_questions:
             user_content = (
                 f"{chr(10).join(context_parts)}\n\n"
-                f"Hãy đặt thêm đúng {target_count} câu hỏi vấn đáp MỚI trực tiếp cho sinh viên ('bạn') từ các đoạn nội dung trên. "
+                f"Hãy đặt đúng {target_count} câu hỏi vấn đáp MỚI trực tiếp cho sinh viên ('bạn') từ các đoạn nội dung trên. "
                 f"{tier_req}"
-                f"KHÔNG trùng đáp án với các câu đã hỏi, KHÔNG lấy tên mục làm chủ ngữ ('Mục ... đã'), KHÔNG nhắc mã S1/S2 hay số hiệu công thức/bảng trơ trọi trong 'question_text', điền đủ 'expected_answer_outline' và 'source_refs' dưới dạng JSON hợp lệ."
+                f"KHÔNG đặt thêm mức độ khó không được yêu cầu ở trên, KHÔNG trùng đáp án với các câu đã hỏi, KHÔNG lấy tên mục làm chủ ngữ ('Mục ... đã'), KHÔNG nhắc mã S1/S2 hay số hiệu công thức/bảng trơ trọi trong 'question_text', điền đủ 'expected_answer_outline' và 'source_refs' dưới dạng JSON hợp lệ."
             )
         else:
             user_content = (
                 f"{chr(10).join(context_parts)}\n\n"
-                f"Hãy đặt đủ {target_count} câu hỏi vấn đáp bảo vệ trực tiếp cho sinh viên ('bạn') trải đều các đoạn nội dung từ đầu đến cuối "
-                f"(bắt buộc phân bổ đủ khoảng {easy_target} câu 'easy', {medium_target} câu 'medium', và ít nhất {hard_target} câu 'hard' phản biện sâu về giới hạn kết quả đo/mẫu, đánh đổi thiết kế hoặc tình huống giả định 'Nếu...'). "
+                f"Hãy đặt đúng {target_count} câu hỏi vấn đáp bảo vệ trực tiếp cho sinh viên ('bạn') từ các đoạn nội dung trên. "
+                f"{tier_req}"
                 f"Câu hỏi phải tự nhiên khi đọc thành tiếng (tuyệt đối không viết mã S1/S2, chữ 'chunk', chữ 'tác giả', 'Mục ... đã', hay số hiệu công thức/bảng như '(2.2)' vào 'question_text'), "
-                f"điền đầy đủ 'expected_answer_outline' (2-3 gạch đầu dòng) và 'source_refs' dưới dạng JSON hợp lệ."
+                f"điền đầy đủ 'expected_answer_outline' (2-3 ý) và 'source_refs' dưới dạng JSON hợp lệ."
             )
 
         raw_questions: List[Dict[str, Any]] = []
@@ -854,10 +1363,15 @@ class QuestionGeneratorService:
                 payload["format"] = "json"
 
             batch_stat: Dict[str, Any] = {
+                "round_index": active_plan.get("round_index", 0) if active_plan else 0,
+                "batch_id": active_plan.get("batch_id", 1) if active_plan else 1,
+                "requested": target_count,
                 "target": target_count,
+                "tier_plan": {"easy": easy_target, "medium": medium_target, "hard": hard_target},
                 "attempt": attempt + 1,
                 "used_schema": attempt == 0,
             }
+            cur_metrics = self._get_current_metrics()
             try:
                 with httpx.Client(timeout=self.timeout) as client:
                     resp = client.post(f"{self.base_url}/api/chat", json=payload)
@@ -873,13 +1387,13 @@ class QuestionGeneratorService:
                 extracted_items, json_shape = self._extract_items(raw_content, key="questions")
                 batch_stat["json_shape"] = json_shape
                 batch_stat["parsed_items"] = len(extracted_items)
-                if self._active_run_metrics is not None:
-                    self._active_run_metrics["batches"].append(batch_stat)
+                if cur_metrics is not None:
+                    cur_metrics["batches"].append(batch_stat)
 
                 if extracted_items:
                     raw_questions = extracted_items
-                    if self._active_run_metrics is not None:
-                        self._active_run_metrics["parsed_items"] += len(extracted_items)
+                    if cur_metrics is not None:
+                        cur_metrics["parsed_items"] += len(extracted_items)
                     break
 
                 logger.warning(
@@ -887,10 +1401,10 @@ class QuestionGeneratorService:
                 )
             except Exception as req_err:
                 batch_stat["error"] = f"{type(req_err).__name__}: {str(req_err)[:160]}"
-                if self._active_run_metrics is not None:
-                    self._active_run_metrics["batches"].append(batch_stat)
-                # If Ollama returned 400 on JSON schema, retry cleanly with plain JSON format; on ConnectError fail fast
-                if attempt == 0 and not isinstance(req_err, httpx.ConnectError):
+                if cur_metrics is not None:
+                    cur_metrics["batches"].append(batch_stat)
+                # Avoid nested double timeouts: only retry inside _call_ollama on fast schema/HTTP status issues, never on ReadTimeout/ConnectError
+                if attempt == 0 and not isinstance(req_err, (httpx.ConnectError, httpx.ReadTimeout)):
                     logger.warning(f"Ollama question request failed on attempt 1/2 ({req_err}); retrying once...")
                 else:
                     raise
@@ -1242,32 +1756,66 @@ class QuestionGeneratorService:
         corpus_numbers: Set[str],
     ) -> Tuple[bool, str]:
         """
-        Check whether a question asserts a concrete proper technology/acronym or measured number
-        that does not exist anywhere in the thesis corpus.
-        Explicitly hypothetical questions ('Nếu...', 'Giả sử...') and contrast/gap mentions
-        ('thay vì X', 'chưa triển khai X') are allowed as valid academic critique.
+        Check each clause/sentence of a question independently so that a trailing hypothetical
+        clause ('Nếu...') NEVER excuses an unsupported factual assertion in an earlier clause
+        (e.g. 'Hệ thống đã thử nghiệm với 5.000 người dùng. Nếu mở rộng thêm thì sao?').
         """
         q_text = (question_text or "").strip()
-        q_lower = q_text.lower()
+        if not q_text:
+            return False, ""
 
-        is_hypothetical = bool(
-            re.search(
-                r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|khi có|khi lượng|khi số lượng|khi quy mô|nếu tăng|nếu mở rộng|giả thiết)\b",
-                q_lower,
-            )
+        allowed_generic = {
+            "ai", "it", "ui", "ux", "db", "qa", "kpi", "web", "app", "url", "http", "https",
+            "pdf", "docx", "pptx", "json", "html", "css", "ram", "cpu", "gpu", "os", "api",
+            "csdl", "cntt", "nckh", "sv", "gv", "vn", "tp", "uc", "erd", "mvc", "mvvm",
+            "orm", "crud", "rest", "restful", "jwt", "cors", "csrf", "xss", "sql", "nosql",
+            "oop", "solid", "agile", "scrum", "sdk", "cli", "ide", "ssl", "tls", "dns",
+            "backend", "frontend", "fullstack", "client", "server", "database", "framework",
+            "library", "module", "modules", "service", "services", "system", "token", "session",
+            "cookie", "cache", "caching", "user", "users", "admin", "model", "models", "data",
+            "dataset", "schema", "table", "query", "index", "queue", "worker", "async",
+            "webhook", "endpoint", "router", "controller", "middleware", "component",
+            "interface", "script", "pipeline", "cloud", "online", "offline", "website",
+            "webapp", "mobile", "desktop", "browser", "video", "audio", "media", "file",
+            "upload", "download", "login", "logout", "realtime", "dashboard", "report",
+            "testing", "unit", "integration", "deploy", "deployment", "hosting", "domain",
+            "socket", "thread", "process", "request", "response", "header", "payload",
+        }
+
+        hypothetical_re = re.compile(
+            r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|khi lượng|khi số lượng|khi quy mô|khi\s+(?:có|đạt|lên\s+tới)\s+\d+|nếu tăng|nếu mở rộng|giả thiết)\b",
+            re.IGNORECASE,
         )
-
-        # Strip contrast/negative clauses ("thay vì ...", "chưa triển khai ...", "không sử dụng ...")
-        # so comparing against or asking about an unimplemented alternative isn't falsely flagged.
-        asserted_text = re.sub(
-            r"(?:thay vì|so với|chưa\s+(?:triển khai|áp dụng|hỗ trợ|kiểm thử|sử dụng|tích hợp)|không\s+(?:sử dụng|dùng|áp dụng))[^,?.:;]*",
-            " ",
+        # Also split before mid-sentence hypothetical scale clauses ("... nằm ở đâu khi có 10.000 người dùng...")
+        clauses = re.split(
+            r"(?<=[.?!;])\s+|\s*,\s*(?=(?:nếu|giả sử|giả định|vậy nếu|trong trường hợp)\b)|\s+(?=khi\s+(?:có|đạt|mở\s+rộng|quy\s+mô|số\s+lượng|lượng)\b)",
             q_text,
             flags=re.IGNORECASE,
         )
 
-        # 1. Check explicit quantitative claims with units (unless hypothetical)
-        if not is_hypothetical:
+        for raw_clause in clauses:
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+
+            # If a single sentence has "..., nếu ..." inside it, still check the asserted prefix before "nếu"
+            hyp_match = hypothetical_re.search(clause)
+            if hyp_match:
+                prefix_before_hyp = clause[: hyp_match.start()].strip(" ,;:-")
+                # Purely hypothetical clause (marker is at/near the beginning) -> allowed critique
+                if len(prefix_before_hyp) < 18:
+                    continue
+                clause = prefix_before_hyp
+
+            # Strip contrast/negative phrases ("thay vì ...", "chưa triển khai ...", "không sử dụng ...")
+            asserted_text = re.sub(
+                r"(?:thay vì|so với|chưa\s+(?:triển khai|áp dụng|hỗ trợ|kiểm thử|sử dụng|tích hợp)|không\s+(?:sử dụng|dùng|áp dụng))[^,?.:;]*",
+                " ",
+                clause,
+                flags=re.IGNORECASE,
+            )
+
+            # 1. Check explicit quantitative claims with units in this asserted clause
             unit_matches = re.findall(
                 r"\b(\d+(?:[.,]\d+)?)\s*(?:%|ms|req/s|người dùng|users?|mẫu|chi nhánh|bản ghi|khách hàng|bệnh nhân|gb|mb|triệu|nghìn)\b",
                 asserted_text.lower(),
@@ -1277,35 +1825,14 @@ class QuestionGeneratorService:
                 if len(norm_num) >= 2 and norm_num not in corpus_numbers and raw_num not in corpus_lower:
                     return True, f"unsupported_metric:{raw_num}"
 
-        # 2. Check concrete non-Vietnamese proper technical acronyms / CamelCase / named tech tools
-        # (only on asserted text, not hypothetical/contrast clauses)
-        if not is_hypothetical:
-            allowed_generic = {
-                "ai", "it", "ui", "ux", "db", "qa", "kpi", "web", "app", "url", "http", "https",
-                "pdf", "docx", "pptx", "json", "html", "css", "ram", "cpu", "gpu", "os", "api",
-                "csdl", "cntt", "nckh", "sv", "gv", "vn", "tp", "uc", "erd", "mvc", "mvvm",
-                "orm", "crud", "rest", "restful", "jwt", "cors", "csrf", "xss", "sql", "nosql",
-                "oop", "solid", "agile", "scrum", "sdk", "cli", "ide", "ssl", "tls", "dns",
-                "backend", "frontend", "fullstack", "client", "server", "database", "framework",
-                "library", "module", "modules", "service", "services", "system", "token", "session",
-                "cookie", "cache", "caching", "user", "users", "admin", "model", "models", "data",
-                "dataset", "schema", "table", "query", "index", "queue", "worker", "async",
-                "webhook", "endpoint", "router", "controller", "middleware", "component",
-                "interface", "script", "pipeline", "cloud", "online", "offline", "website",
-                "webapp", "mobile", "desktop", "browser", "video", "audio", "media", "file",
-                "upload", "download", "login", "logout", "realtime", "dashboard", "report",
-                "testing", "unit", "integration", "deploy", "deployment", "hosting", "domain",
-                "socket", "thread", "process", "request", "response", "header", "payload",
-            }
+            # 2. Check concrete proper technical acronyms / CamelCase / named tools in this asserted clause
             entity_candidates: Set[str] = set()
-            # Acronyms & hyphenated model/method names (e.g. CEFR, SM-2, RESTful, FastAPI, PostgreSQL)
             for m in re.findall(
                 r"\b(?:[A-Z]{2,}[0-9-]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z]{2,}-\d+)\b",
                 asserted_text,
             ):
                 entity_candidates.add(m.lower())
 
-            # Non-sentence-initial ASCII capitalized proper nouns (e.g. Blockchain, Ethereum, MongoDB, Kubernetes)
             for match in re.finditer(r"(?<![.?!:\n]\s)(?<!^)\b([A-Z][a-z]{3,})\b", asserted_text):
                 word = match.group(1)
                 if word.isascii():
@@ -1316,6 +1843,17 @@ class QuestionGeneratorService:
                     continue
                 if ent not in corpus_lower:
                     return True, f"unsupported_entity:{ent}"
+
+            # 3. Check explicit factual failure/trouble assertions ("hiện đang gặp khó khăn...", "kết quả cho thấy ... không đạt")
+            trouble_match = re.search(
+                r"(?:hiện\s+đang\s+gặp\s+khó\s+khăn|kết\s+quả\s+thử\s+nghiệm\s+cho\s+thấy\s+.{3,60}?\s+không\s+đạt)",
+                asserted_text.lower(),
+            )
+            if trouble_match:
+                clause_toks = self._question_content_tokens(asserted_text)
+                missing_toks = [t for t in clause_toks if len(t) >= 4 and t not in corpus_lower]
+                if len(clause_toks) >= 3 and (len(missing_toks) / len(clause_toks)) >= 0.45:
+                    return True, "unsupported_factual_claim"
 
         return False, ""
 
@@ -1645,6 +2183,8 @@ class QuestionGeneratorService:
             if not is_dup:
                 kept.append((cand_q, cand_score))
                 kept_meta.append((cand_q_toks, cand_o_toks, cand_src, cand_q_emb, cand_o_emb))
+            else:
+                self._record_drop("dedup:answer_equivalence")
 
         return kept
 
@@ -1775,6 +2315,10 @@ class QuestionGeneratorService:
         ):
             return "rewrite", "chunk_or_source_id_leak"
 
+        # 3b. Unfilled square-bracket template placeholder copied from prompt ("Nếu [điều kiện biên/quy mô thay đổi]...")
+        if re.search(r"\[[^\[\]\n]{2,80}\]", q_text):
+            return "rewrite", "unfilled_template_bracket"
+
         # 4. CJK character leakage in question text
         if self._CJK_RE.search(q_text):
             return "rewrite", "cjk_leak"
@@ -1798,8 +2342,8 @@ class QuestionGeneratorService:
                 return "drop", "blind_ref_without_substance"
             return "rewrite", "blind_numbering_ref"
 
-        # 6. Third-person reading-comprehension framing ("tác giả đã khảo sát...")
-        if re.search(r"\btác\s+giả\b", q_lower):
+        # 6. Third-person reading-comprehension framing ("tác giả đã khảo sát...", "sinh viên đã nói rằng...")
+        if re.search(r"\b(?:tác\s+giả|sinh\s+viên\s+đã\s+(?:nói|viết|nêu|trình\s+bày))\b", q_lower):
             return "rewrite", "third_person_author"
 
         # 7. Rote textbook/slide recitation imperative ("Mô tả công nghệ và lợi ích của nó.")
@@ -2010,86 +2554,107 @@ class QuestionGeneratorService:
         self,
         question_text: str,
         outline_text: str,
+        initial_difficulty: Optional[QuestionDifficulty] = None,
     ) -> QuestionDifficulty:
         """
-        Determine question difficulty AFTER question + outline exist, based on what cognitive
-        work the student must actually perform to answer (applicable across all majors):
-        - HARD: Defend trade-offs, interpret limits of evidence/generalizability, analyze risks/edge cases, or reason through a hypothetical scenario.
-        - MEDIUM: Explain why a method/tool/design was chosen, connect findings to design decisions, or walk through how a mechanism handles a concrete case.
-        - EASY: Summarize problem context, objectives, scope boundaries, or recount/list features, results, or admitted limitations.
+        Determine question difficulty based on actual cognitive demand across question + outline,
+        using the model's initial label only as a tie-breaking signal when phrasing is ambiguous:
+        - EASY: Direct identification, listing, recounting scope/objectives/features/results/examples already stated in the document.
+        - MEDIUM: Explaining rationale ('why'), connecting findings to design choices, or walking through how a mechanism handles a case.
+        - HARD: Defending trade-offs, critiquing limits of evidence/generalizability, or reasoning through a counterfactual/failure scenario.
         """
         q_lower = (question_text or "").strip().lower()
         o_lower = (outline_text or "").strip().lower()
         combined = f"{q_lower} {o_lower}"
 
-        # 1. Strong HARD signals in the question itself (requires genuine critique / counterfactual / evidence limit / edge cases)
+        # Strip purely illustrative "recount an existing example from the thesis" tail so it doesn't falsely inflate recall -> Medium
+        q_core = re.sub(
+            r"(?:hãy\s+)?(?:đưa\s+ra|lấy|nêu)\s+một\s+ví\s+dụ\s+(?:cụ\s+thể\s+)?(?:từ|trong)\s+(?:nội\s+dung\s+)?(?:đề\s+tài|đề\s+án|đồ\s+án|báo\s+cáo|tài\s+liệu)[^?.!]*[?.!]?",
+            " ",
+            q_lower,
+        ).strip()
+
+        # 1. Check direct recall / listing / identification FIRST (prevents 'khi có đơn hàng mới... hiển thị trường nào?' or 'liệt kê... khi mất kết nối' from becoming HARD!)
+        is_direct_listing_or_recall = bool(
+            re.search(
+                r"\b(?:liệt\s+kê|kể\s+tên|nêu\s+(?:rõ\s+)?(?:mục\s+tiêu|phạm\s+vi|đối\s+tượng|các\s+bước|danh\s+sách|những\s+chức\s+năng)|"
+                r"tóm\s+tắt\s+(?:mục\s+tiêu|nội\s+dung|phạm\s+vi|kết\s+quả)|phạm\s+vi\s+.*?\s+giới\s+hạn|"
+                r"bao\s+gồm\s+những\s+(?:nội\s+dung|chức\s+năng|thành\s+phần|bước|gì)|gồm\s+những\s+gì|"
+                r"hiển\s+thị\s+những\s+(?:trường|thông\s+tin|nội\s+dung|dữ\s+liệu)\s+nào|những\s+trường\s+thông\s+tin\s+nào|"
+                r"tập\s+trung\s+vào\s+bài\s+toán\s+nào|sử\s+dụng\s+những\s+công\s+nghệ|tích\s+hợp\s+các\s+module|"
+                r"chỉ\s+ra\s+những\s+hạn\s+chế\s+nào|những\s+hạn\s+chế\s+nào|đề\s+cập\s+đến\s+hướng\s+phát\s+triển|"
+                r"đối\s+tượng\s+thụ\s+hưởng|bạn\s+nhận\s+thấy\s+gì\s+về)\b",
+                q_core,
+            )
+        )
+        has_deep_reasoning_or_critique = bool(
+            re.search(
+                r"\b(?:vì\s+sao|tại\s+sao|lý\s+do\s+nào|cơ\s+sở\s+nào|căn\s+cứ\s+nào|thay\s+vì|so\s+sánh|đánh\s+đổi|trade-?off|"
+                r"ảnh\s+hưởng\s+(?:nhiều\s+nhất|như\s+thế\s+nào|thế\s+nào)\s+đến\s+(?:thiết\s+kế|kết\s+luận|độ\s+chính\s+xác|độ\s+tin\s+cậy|hiệu\s+suất)|"
+                r"nếu\s+.*?(?:tăng|giảm|thay\s+đổi|mở\s+rộng|không\s+hoạt\s+động|gặp\s+sự\s+cố)|giả\s+sử|giả\s+định|"
+                r"kết\s+luận\s+nào\s+vẫn\s+cần|cần\s+đo\s+kiểm\s+thêm)\b",
+                q_core,
+            )
+        )
+        if is_direct_listing_or_recall and not has_deep_reasoning_or_critique:
+            return QuestionDifficulty.EASY
+
+        # 2. Genuine HARD signals: counterfactual reasoning, limits of evidence, trade-offs, failure/exception recovery analysis
         hard_q_patterns = (
-            r"\b(?:nếu|giả sử|giả định|trong trường hợp|khi mở rộng|khi quy mô|khi có|khi lượng|khi xảy ra|biến động bất lợi)\b",
-            r"kết luận\s+(?:được\s+gì|nào|đến\s+đâu|chắc\s+chắn)",
+            r"\b(?:nếu|giả\s+sử|giả\s+định|giả\s+thiết)\b",
+            r"\btrong\s+trường\s+hợp\s+.*?(?:tăng|giảm|thay\s+đổi|quá\s+tải|lỗi|sự\s+cố|không\s+hoạt\s+động|không\s+cho\s+phép|bị\s+hạn\s+chế|mất\s+kết\s+nối)",
+            r"\bkhi\s+(?:mở\s+rộng\s+quy\s+mô|quy\s+mô\s+.*?tăng|số\s+lượng\s+.*?tăng|lượng\s+truy\s+cập\s+tăng|biến\s+động\s+bất\s+lợi|có\s+\d+[\d.,]*\s*(?:người\s+dùng|truy\s+cập|yêu\s+cầu))",
+            r"kết\s+luận\s+(?:được\s+gì|nào|đến\s+đâu|chắc\s+chắn)",
             r"cần\s+(?:đo|kiểm\s+chứng|khảo\s+sát|thu\s+thập|thử\s+nghiệm|đo\s+kiểm)\s+(?:thêm\s+)?gì",
             r"(?:cần\s+thêm|vẫn\s+cần)\s+(?:phép\s+đo|bằng\s+chứng|dữ\s+liệu|đo\s+kiểm)",
             r"ảnh\s+hưởng\s+(?:như\s+)?thế\s+nào\s+đến\s+(?:kết\s+luận|độ\s+chính\s+xác|độ\s+tin\s+cậy|tính\s+khách\s+quan|khả\s+năng\s+khái\s+quát|tính\s+ổn\s+định)",
-            r"\b(?:đánh\s+đổi|trade-?off|điểm\s+nghẽn|rủi\s+ro\s+(?:lớn\s+nhất|nghiêm\s+trọng|tiềm\s+ẩn|kỹ\s+thuật)|rò\s+rỉ\s+dữ\s+liệu|sai\s+lệch|xung\s+đột\s+dữ\s+liệu|lỗ\s+hổng)\b",
-            r"\b(?:xử\s+lý\s+ngoại\s+lệ|tình\s+huống\s+ngoại\s+lệ|edge\s*cases?|quá\s+tải|chịu\s+tải|khả\s+năng\s+mở\s+rộng|mất\s+kết\s+nối|gặp\s+sự\s+cố)\b",
+            r"\b(?:đánh\s+đổi|trade-?off|điểm\s+nghẽn|rủi\s+ro\s+(?:lớn\s+nhất|nghiêm\s+trọng|tiềm\s+ẩn|kỹ\s+thuật)|rò\s+rỉ\s+dữ\s+liệu|sai\s+lệch\s+chọn\s+mẫu|xung\s+đột\s+dữ\s+liệu|lỗ\s+hổng)\b",
+            r"\b(?:xử\s+lý\s+ngoại\s+lệ|tình\s+huống\s+ngoại\s+lệ|edge\s*cases?)\b",
+            r"\b(?:xử\s+lý|ứng\s+phó|khắc\s+phục|đảm\s+bảo)\s+.*?\b(?:khi\s+mất\s+kết\s+nối|khi\s+.*?gặp\s+sự\s+cố|khi\s+quá\s+tải)\b",
         )
-        if any(re.search(pat, q_lower) for pat in hard_q_patterns):
+        if any(re.search(pat, q_core) for pat in hard_q_patterns):
             return QuestionDifficulty.HARD
 
-        # Multi-part critique: asks both cause/mechanism/difficulty AND failure/limitation/mitigation/trade-off
+        # Multi-part critique: asks both cause/mechanism AND failure/limitation/mitigation/trade-off
         has_why_or_how = bool(
             re.search(
-                r"\b(?:vì sao|tại sao|làm thế nào|bằng cách nào|cơ sở nào|căn cứ nào|như thế nào|nguyên nhân)\b",
-                q_lower,
+                r"\b(?:vì\s+sao|tại\s+sao|làm\s+thế\s+nào|bằng\s+cách\s+nào|cơ\s+sở\s+nào|căn\s+cứ\s+nào|nguyên\s+nhân)\b",
+                q_core,
             )
         )
         has_critique_tail = bool(
             re.search(
-                r"\b(?:hạn chế|nhược điểm|rủi ro|khắc phục|dự phòng|chưa giải quyết triệt để|lộ trình nâng cấp|sự cố|thất bại|giới hạn của)\b",
-                q_lower,
+                r"\b(?:rủi\s+ro|dự\s+phòng|chưa\s+giải\s+quyết\s+triệt\s+để|lộ\s+trình\s+nâng\s+cấp|thất\s+bại|giới\s+hạn\s+của\s+bằng\s+chứng|khả\s+năng\s+mở\s+rộng|chịu\s+tải)\b",
+                q_core,
             )
         )
-        if has_why_or_how and has_critique_tail and not re.search(r"\bnhững\s+hạn\s+chế\s+nào\b", q_lower):
+        if has_why_or_how and has_critique_tail:
             return QuestionDifficulty.HARD
 
-        # Also promote to HARD if question asks about impact/validity/stability AND outline explicitly requires trade-off/mitigation analysis
-        if re.search(r"\b(?:tính ổn định|độ nhạy|độ tin cậy|khắt khe và khách quan nhất|hiệu năng|bảo mật)\b", q_lower) and any(
+        if re.search(r"\b(?:tính\s+ổn\s+định|độ\s+nhạy|khắt\s+khe\s+và\s+khách\s+quan\s+nhất|khả\s+năng\s+mở\s+rộng|chịu\s+tải)\b", q_core) and any(
             k in o_lower for k in ("kịch bản dự phòng", "hạn chế cốt lõi", "lộ trình phát triển", "phòng ngừa", "điểm nghẽn", "đánh đổi")
         ):
             return QuestionDifficulty.HARD
 
-        # 2. Pure recall / listing / summarizing patterns -> EASY (even if about testing, tech stack, or limitations!)
-        is_pure_recall_opener = bool(
-            re.search(
-                r"\b(?:tóm tắt mục tiêu|phạm vi .* giới hạn|bao gồm những nội dung|tập trung vào bài toán nào|"
-                r"sử dụng những công nghệ|tích hợp các module|chỉ ra những hạn chế nào|những hạn chế nào|"
-                r"đề cập đến hướng phát triển|đối tượng thụ hưởng)\b",
-                q_lower,
-            )
-        )
-        has_reasoning_demand = bool(
-            re.search(
-                r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thay vì|so sánh|khác biệt cốt lõi|"
-                r"ảnh hưởng nhiều nhất|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp)|đưa ra (?:một )?ví dụ|"
-                r"tối ưu|cải thiện|khắc phục|giải thích cách|đảm bảo tính|kiểm chứng)\b",
-                q_lower,
-            )
-        )
-        if is_pure_recall_opener and not has_reasoning_demand:
-            return QuestionDifficulty.EASY
-
-        # 3. MEDIUM signals: rationale, optimization, comparison, mechanism walkthrough, applying to a concrete case
+        # 3. MEDIUM signals: rationale, comparison, mechanism walkthrough, applying to a concrete input case
         medium_q_patterns = (
-            r"\b(?:vì sao|tại sao|lý do|cơ sở nào|căn cứ nào|thúc đẩy|quyết định chọn|quyết định sử dụng|lựa chọn)\b",
-            r"\b(?:so sánh|thay vì|khác biệt cốt lõi|ưu nhược điểm)\b",
-            r"\b(?:cơ chế|quy trình|luồng xử lý|vận hành|hoạt động như thế nào|tổ chức như thế nào|xử lý .* như thế nào|áp dụng .* như thế nào|triển khai .* như thế nào|sử dụng .* như thế nào)\b",
-            r"\b(?:tối ưu|cải thiện|khắc phục|giải quyết|phân tích|đánh giá|tuân thủ|đảm bảo|kiểm chứng|điều kiện tiên quyết)\b",
-            r"\b(?:ảnh hưởng (?:nhiều nhất|thế nào|ra sao)|lấy một (?:ví dụ|chức năng|câu trả lời|trường hợp)|đưa ra (?:một )?ví dụ|minh họa)\b",
+            r"\b(?:vì\s+sao|tại\s+sao|lý\s+do|cơ\s+sở\s+nào|căn\s+cứ\s+nào|thúc\s+đẩy|quyết\s+định\s+chọn|quyết\s+định\s+sử\s+dụng)\b",
+            r"\b(?:so\s+sánh|thay\s+vì|khác\s+biệt\s+cốt\s+lõi|ưu\s+nhược\s+điểm)\b",
+            r"\b(?:luồng\s+xử\s+lý|vận\s+hành\s+như\s+thế\s+nào|hoạt\s+động\s+như\s+thế\s+nào|tổ\s+chức\s+như\s+thế\s+nào|xử\s+lý\s+.*?\s+như\s+thế\s+nào|áp\s+dụng\s+.*?\s+như\s+thế\s+nào|triển\s+khai\s+.*?\s+như\s+thế\s+nào)\b",
+            r"\b(?:tối\s+ưu|cải\s+thiện|khắc\s+phục|tuân\s+thủ|đảm\s+bảo\s+tính|kiểm\s+chứng|điều\s+kiện\s+tiên\s+quyết)\b",
+            r"\b(?:ảnh\s+hưởng\s+(?:nhiều\s+nhất|lớn\s+nhất|thế\s+nào|ra\s+sao)\s+đến\s+thiết\s+kế|lấy\s+một\s+(?:trường\s+hợp\s+đầu\s+vào|chức\s+năng|câu\s+trả\s+lời)|giải\s+thích\s+cách)\b",
         )
-        if any(re.search(pat, q_lower) for pat in medium_q_patterns):
+        if any(re.search(pat, q_core) for pat in medium_q_patterns):
             return QuestionDifficulty.MEDIUM
 
-        # Fallback: check outline complexity
-        if any(k in combined for k in ("so sánh", "đánh đổi", "cơ chế", "quy trình", "kiểm chứng")):
+        # 4. Use initial LLM label + outline depth when phrasing is neutral
+        outline_has_tradeoff = any(k in o_lower for k in ("đánh đổi", "giới hạn bằng chứng", "kịch bản dự phòng", "sai lệch"))
+        outline_has_mechanism = any(k in combined for k in ("so sánh", "cơ chế", "quy trình", "kiểm chứng", "lý do"))
+        if initial_difficulty == QuestionDifficulty.HARD and outline_has_tradeoff:
+            return QuestionDifficulty.HARD
+        if initial_difficulty == QuestionDifficulty.EASY and not outline_has_tradeoff:
+            return QuestionDifficulty.EASY
+        if initial_difficulty == QuestionDifficulty.MEDIUM or outline_has_mechanism:
             return QuestionDifficulty.MEDIUM
 
         return QuestionDifficulty.EASY
@@ -2211,7 +2776,9 @@ class QuestionGeneratorService:
         }
         for q, score in scored_questions:
             q.difficulty = self._classify_cognitive_difficulty(
-                q.question_text, q.expected_answer_outline
+                q.question_text,
+                q.expected_answer_outline,
+                initial_difficulty=q.difficulty,
             )
             buckets[q.difficulty].append((q, score))
 
