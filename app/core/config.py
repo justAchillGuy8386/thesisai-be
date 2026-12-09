@@ -34,6 +34,7 @@ class Settings(BaseSettings):
 
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]
+    CORS_ORIGIN_REGEX: str = ""
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
