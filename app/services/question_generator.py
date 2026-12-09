@@ -72,8 +72,30 @@ _RECOMMENDED_SECONDS: Dict[QuestionDifficulty, int] = {
 # Patterns for boilerplate filtering, hygiene, and minimal difficulty guardrails
 _BOILERPLATE_HEADING_RE = re.compile(
     r"(mục\s*lục|table\s+of\s+contents|danh\s*mục\s+(hình|bảng|từ\s+viết\s+tắt|ký\s+hiệu)"
-    r"|lời\s+(cảm\s+ơn|cam\s+đoan|mở\s+đầu\s*$|nói\s+đầu)"
+    r"|lời\s+(cảm\s+ơn|cám\s+ơn|cam\s+đoan|mở\s+đầu\s*$|nói\s+đầu)"
     r"|tài\s+liệu\s+tham\s+khảo|references|bibliography|phụ\s+lục\s*$)",
+    re.IGNORECASE,
+)
+_BOILERPLATE_PHRASE_RE = re.compile(
+    r"(em\s+xin\s+cam\s+đoan|tôi\s+xin\s+cam\s+đoan|lời\s+cám\s+ơn|lời\s+cảm\s+ơn"
+    r"|ngày\s+giao\s+nhiệm\s+vụ|nhiệm\s+vụ\s+đồ\s+án\s+tốt\s+nghiệp"
+    r"|nhận\s+xét\s+của\s+giảng\s+viên|nhận\s+xét\s+của\s+giáo\s+viên"
+    r"|tài\s+liệu\s+tham\s+khảo)",
+    re.IGNORECASE,
+)
+_COVER_SCHOOL_RE = re.compile(r"(trường\s+đại\s+học|bộ\s+giáo\s+dục)", re.IGNORECASE)
+_COVER_META_RE = re.compile(
+    r"(mã\s+sinh\s+viên|sinh\s+viên\s+thực\s+hiện|giảng\s+viên\s+hướng\s+dẫn"
+    r"|giáo\s+viên\s+hướng\s+dẫn|đồ\s+án\s+tốt\s+nghiệp)",
+    re.IGNORECASE,
+)
+_STUDENT_META_HEAD_RE = re.compile(
+    r"^(?:sinh\s+viên\s+thực\s+hiện|mã\s+sinh\s+viên|giảng\s+viên\s+hướng\s+dẫn|giáo\s+viên\s+hướng\s+dẫn)\s*:",
+    re.IGNORECASE,
+)
+_BIB_ENTRY_RE = re.compile(r"\[\d{1,3}\]")
+_BIB_CUE_RE = re.compile(
+    r"((?:19|20)\d{2}\b|https?://|\bdoi\s*:|\bedition\b|truy\s+cập\s+tại|\bnxb\b|nhà\s+xuất\s+bản)",
     re.IGNORECASE,
 )
 _TOC_DOTS_RE = re.compile(r"\.{5,}\s*\d+")
@@ -85,6 +107,11 @@ _INTERNAL_LEAK_RE = re.compile(
 )
 _LEADING_PREFIX_RE = re.compile(
     r"^\s*(?:câu(?:\s+hỏi)?\s*\d+\s*[:.\-)]|\d+\s*[.)\-]|[-•*]|\[S\d+\]\s*[:\-]?)\s*",
+    re.IGNORECASE,
+)
+_LEADING_SOURCE_REF_RE = re.compile(
+    r"^(?:theo|trong|từ|dựa\s+(?:vào|trên))\s+(?:đoạn(?:\s+(?:trích|nguồn|văn))?|nguồn)\s+"
+    r"#?\[?S\d+\]?\s*[,;:–—-]\s*",
     re.IGNORECASE,
 )
 _RECALL_ONLY_RE = re.compile(
@@ -482,6 +509,15 @@ class QuestionGeneratorService:
             return True
         if _TOC_DOTS_RE.search(text):
             return True
+        if _BOILERPLATE_PHRASE_RE.search(text):
+            return True
+        if _STUDENT_META_HEAD_RE.search(text):
+            return True
+        if _COVER_SCHOOL_RE.search(text) and _COVER_META_RE.search(text):
+            return True
+        # Bibliography block: >= 2 bracketed citations accompanied by bibliographic cues (year/URL/DOI/edition)
+        if len(_BIB_ENTRY_RE.findall(text)) >= 2 and _BIB_CUE_RE.search(text):
+            return True
         head = text[:120]
         if _BOILERPLATE_HEADING_RE.search(head) and len(text) < 500:
             return True
@@ -509,7 +545,7 @@ class QuestionGeneratorService:
             key=lambda c: (getattr(c, "document_id", 0) or 0, c.chunk_index, c.id),
         )
         substantive = [c for c in ordered if not self._is_boilerplate_chunk(c)]
-        if len(substantive) < desired_count:
+        if not substantive:
             substantive = [c for c in ordered if (c.text or "").strip()]
 
         fresh = [c for c in substantive if c.id not in exclude_chunk_ids]
@@ -577,7 +613,10 @@ class QuestionGeneratorService:
         chosen = list(backup_slots[start_idx : start_idx + count])
         chosen_ids = {s.chunk.id for s in chosen}
         if len(chosen) < count:
-            extras = [c for c in fallback_chunks if c.id not in chosen_ids and (c.text or "").strip()]
+            clean_chunks = [c for c in fallback_chunks if not self._is_boilerplate_chunk(c)]
+            if not clean_chunks:
+                clean_chunks = [c for c in fallback_chunks if (c.text or "").strip()]
+            extras = [c for c in clean_chunks if c.id not in chosen_ids]
             extras.sort(key=lambda c: (c.id in used_chunk_ids, -self._chunk_quality_score(c)))
             for ch in extras:
                 if len(chosen) >= count:
@@ -591,6 +630,18 @@ class QuestionGeneratorService:
                 if ex:
                     chosen.append(_SourceSlot(ref="S0", chunk=ch, excerpt=ex))
                     chosen_ids.add(ch.id)
+            if len(chosen) < count:
+                for ch in clean_chunks:
+                    if len(chosen) >= count:
+                        break
+                    ex = evidence_excerpt(
+                        ch.text or "",
+                        focus=_SUBSTANTIVE_CUES,
+                        limit=self.EXCERPT_LIMIT,
+                        alternate=True,
+                    ) or evidence_excerpt(ch.text or "", limit=self.EXCERPT_LIMIT)
+                    if ex:
+                        chosen.append(_SourceSlot(ref="S0", chunk=ch, excerpt=ex))
         return [
             _SourceSlot(ref=f"S{i}", chunk=s.chunk, excerpt=s.excerpt)
             for i, s in enumerate(chosen, start=1)
@@ -707,40 +758,28 @@ class QuestionGeneratorService:
         ]
         plan_text = ", ".join(plan_parts)
 
-        summary_line = ""
-        if profile_data and profile_data.summary:
-            summary_line = f"Tóm tắt đồ án: {profile_data.summary[:350]}\n"
-
         sources_block = "\n\n".join(
             f"[{s.ref}] (Mục: {s.chunk.section_title or 'Nội dung đồ án'}, Trang: {s.chunk.page_number or '?'})\n{s.excerpt}"
             for s in slots
         )
-
-        avoid_block = ""
-        if existing_questions:
-            recent = "\n".join(f"- {q[:120]}" for q in existing_questions[-8:])
-            avoid_block = f"\nKhông lặp lại các ý đã hỏi:\n{recent}\n"
 
         system_prompt = (
             "Bạn là giảng viên hội đồng chấm bảo vệ đồ án tốt nghiệp đại học tại Việt Nam.\n"
             "Nhiệm vụ: Tạo câu hỏi vấn đáp bảo vệ đồ án bám sát từng đoạn tài liệu được cung cấp.\n"
             "Quy tắc bắt buộc:\n"
             "1. Viết 100% bằng tiếng Việt học thuật tự nhiên (giữ thuật ngữ chuyên ngành tiếng Anh như API, JWT, SQL, RAG... nếu có trong tài liệu; tuyệt đối KHÔNG dùng chữ Trung/Nhật/Hàn).\n"
-            "2. Mỗi đoạn nguồn S1..Sk sinh ĐÚNG 1 câu hỏi và ghi mã đoạn đó vào trường source_ref.\n"
-            "3. Câu hỏi phải nói trực tiếp với sinh viên ('Em hãy...', 'Vì sao em chọn...', 'Nếu..., em xử lý thế nào?'), KHÔNG nhắc mã S1, chunk hay 'đoạn trích' trong câu hỏi và dàn ý.\n"
-            "4. Định nghĩa độ khó:\n"
+            "2. Mỗi đoạn nguồn sinh ĐÚNG 1 câu hỏi. Ghi mã đoạn vào source_ref. Viết câu hỏi như khi hỏi trực tiếp sinh viên ('Em hãy...', 'Vì sao em chọn...', 'Nếu..., em xử lý thế nào?').\n"
+            "3. Định nghĩa độ khó:\n"
             "   - easy: Hỏi về mục tiêu, phạm vi, thành phần chính, quy trình hoặc kết quả có nêu trong đoạn.\n"
             "   - medium: Hỏi giải thích cơ chế hoạt động, cách triển khai hoặc lý do thiết kế kỹ thuật.\n"
             "   - hard: Hỏi phản biện sâu về đánh đổi (trade-off), hạn chế, rủi ro, tình huống lỗi hoặc hướng mở rộng/cải tiến.\n"
-            "5. Mỗi câu kèm 2-3 gạch đầu dòng ngắn trong expected_answer_outline bám sát nội dung đoạn nguồn."
+            "4. Mỗi câu kèm 2-3 gạch đầu dòng ngắn trong expected_answer_outline bám sát nội dung đoạn nguồn."
         )
 
         user_prompt = (
             f"Đề tài: {project.title}\n"
-            f"{summary_line}"
             f"Yêu cầu: Sinh đúng {total} câu hỏi (mỗi đoạn S1..S{total} đúng 1 câu), "
-            f"phân bổ độ khó: {plan_text}.\n"
-            f"{avoid_block}\n"
+            f"phân bổ độ khó: {plan_text}.\n\n"
             f"CÁC ĐOẠN TÀI LIỆU NGUỒN:\n{sources_block}"
         )
 
@@ -919,25 +958,39 @@ class QuestionGeneratorService:
             pool_q_vectors.append(q_vec)
 
     @staticmethod
-    def _clean_question_text(text: str) -> str:
+    def _strip_source_ref_prefix(text: str) -> str:
+        cleaned = _LEADING_SOURCE_REF_RE.sub("", text).strip()
+        if cleaned:
+            cleaned = cleaned[0].upper() + cleaned[1:]
+        return cleaned
+
+    @classmethod
+    def _clean_question_text(cls, text: str) -> str:
         cleaned = re.sub(r"\s+", " ", text).strip()
         cleaned = _LEADING_PREFIX_RE.sub("", cleaned).strip()
         cleaned = cleaned.strip("\"'“”")
+        cleaned = cls._strip_source_ref_prefix(cleaned)
         if cleaned and cleaned[-1] not in ("?", ".", "!"):
             cleaned += "?"
         return cleaned
 
-    @staticmethod
-    def _format_outline(raw_outline: Any) -> str:
+    @classmethod
+    def _format_outline(cls, raw_outline: Any) -> str:
         if isinstance(raw_outline, list):
             points = [
-                re.sub(r"^\s*[-•*]+\s*", "", re.sub(r"\s+", " ", str(p)).strip())
+                cls._strip_source_ref_prefix(
+                    re.sub(r"^\s*[-•*]+\s*", "", re.sub(r"\s+", " ", str(p)).strip())
+                )
                 for p in raw_outline
                 if str(p).strip()
             ]
         elif isinstance(raw_outline, str):
             lines = [ln.strip() for ln in raw_outline.splitlines() if ln.strip()]
-            points = [re.sub(r"^\s*[-•*]+\s*", "", ln) for ln in lines if ln]
+            points = [
+                cls._strip_source_ref_prefix(re.sub(r"^\s*[-•*]+\s*", "", ln))
+                for ln in lines
+                if ln
+            ]
         else:
             points = []
         points = [p for p in points if len(p) >= 6][:3]

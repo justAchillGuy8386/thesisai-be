@@ -182,8 +182,21 @@ def test_topup_fills_single_missing_hard_tier():
 
 def test_hygiene_and_minimal_difficulty_guardrail():
     svc = QuestionGeneratorService()
-    # Clean prefix & trailing question mark
+    # Clean prefix & trailing question mark, including "Theo đoạn trích S2, " in question & outline
     assert svc._clean_question_text("Câu 1: Vì sao dùng AWS S3") == "Vì sao dùng AWS S3?"
+    assert (
+        svc._clean_question_text("Theo đoạn trích S2, hệ thống ứng dụng dựa trên những công nghệ nào?")
+        == "Hệ thống ứng dụng dựa trên những công nghệ nào?"
+    )
+    cleaned_outline = svc._format_outline([
+        "Trong đoạn S1, giải thích cơ chế lưu trữ đối tượng trên AWS S3.",
+        "Theo nguồn [S2]: nêu cách phân quyền truy cập tệp PDF.",
+    ])
+    assert "S1" not in cleaned_outline and "[S2]" not in cleaned_outline and "AWS S3" in cleaned_outline
+    assert svc._passes_hygiene(
+        svc._clean_question_text("Theo đoạn trích S2, vì sao em chọn AWS S3 để lưu bảng điểm PDF?"),
+        cleaned_outline,
+    ) is True
 
     # Reject CJK & internal leaks, NEVER falsely reject AWS S3
     good_outline = "- Giải thích cơ chế lưu trữ đối tượng trên AWS S3.\n- Nêu cách phân quyền truy cập tệp PDF."
@@ -267,8 +280,64 @@ def test_allow_fallback_returns_12_questions():
     print("PASS: test_allow_fallback_returns_12_questions")
 
 
+def test_boilerplate_never_reinjected_in_primary_or_backup():
+    """2 clean chunks + 1 bibliography chunk requesting 3 slots must NEVER re-inject bibliography."""
+    svc = QuestionGeneratorService()
+    clean_chunks = _make_chunks(2)
+    bib_chunk = SimpleNamespace(
+        id=999,
+        document_id=1,
+        chunk_index=2,
+        section_title="Tài liệu tham khảo",
+        page_number=50,
+        text="[1] Bootstrap Documentation, 2025. https://getbootstrap.com [2] Steve Krug, Don't Make Me Think, 3rd Edition, 2014.",
+        embedding=None,
+    )
+    cam_doan_chunk = SimpleNamespace(
+        id=998,
+        document_id=1,
+        chunk_index=3,
+        section_title="Phần mở đầu",
+        page_number=5,
+        text="Em xin cam đoan đây là Đồ án tốt nghiệp của bản thân em, không sao chép lại của người khác. " * 3,
+        embedding=None,
+    )
+    in_text_citation_chunk = SimpleNamespace(
+        id=997,
+        document_id=1,
+        chunk_index=4,
+        section_title="2.1 Kiến trúc hệ thống",
+        page_number=15,
+        text="[1] chỉ ra rằng kiến trúc phân tầng ba lớp giúp tách biệt giao diện, nghiệp vụ và dữ liệu để dễ bảo trì mở rộng hệ thống web thương mại điện tử.",
+        embedding=None,
+    )
+    assert svc._is_boilerplate_chunk(bib_chunk) is True
+    assert svc._is_boilerplate_chunk(cam_doan_chunk) is True
+    assert svc._is_boilerplate_chunk(in_text_citation_chunk) is False
+
+    # Primary branch with only 2 clean + 1 bibliography requesting 3 slots
+    primary, backup = svc._select_passage_slots(
+        clean_chunks + [bib_chunk, cam_doan_chunk], desired_count=3, exclude_chunk_ids=set()
+    )
+    assert len(primary) == 3
+    assert all(s.chunk.id not in (999, 998) for s in primary)
+
+    # Backup branch requesting 3 slots also never pulls in boilerplate
+    taken = svc._take_backup_slots(
+        backup_slots=backup,
+        start_idx=0,
+        count=3,
+        fallback_chunks=clean_chunks + [bib_chunk, cam_doan_chunk],
+        used_chunk_ids={clean_chunks[0].id},
+    )
+    assert len(taken) == 3
+    assert all(s.chunk.id not in (999, 998) for s in taken)
+    print("PASS: test_boilerplate_never_reinjected_in_primary_or_backup")
+
+
 if __name__ == "__main__":
     test_passage_selection_filters_boilerplate()
+    test_boilerplate_never_reinjected_in_primary_or_backup()
     test_two_batches_accept_5_4_3_immediately()
     test_topup_fills_single_missing_hard_tier()
     test_hygiene_and_minimal_difficulty_guardrail()
