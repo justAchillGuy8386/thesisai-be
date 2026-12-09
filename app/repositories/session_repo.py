@@ -34,7 +34,8 @@ class SessionRepository:
             .options(
                 joinedload(PracticeSession.questions)
                 .joinedload(Question.answer)
-                .joinedload(Answer.evaluation)
+                .joinedload(Answer.evaluation),
+                joinedload(PracticeSession.presentation_run),
             )
             .filter(PracticeSession.id == session_id)
             .first()
@@ -48,7 +49,8 @@ class SessionRepository:
             .options(
                 joinedload(PracticeSession.questions)
                 .joinedload(Question.answer)
-                .joinedload(Answer.evaluation)
+                .joinedload(Answer.evaluation),
+                joinedload(PracticeSession.presentation_run),
             )
             .filter(
                 PracticeSession.id == session_id,
@@ -63,7 +65,8 @@ class SessionRepository:
         return (
             db.query(PracticeSession)
             .options(
-                joinedload(PracticeSession.questions).joinedload(Question.answer)
+                joinedload(PracticeSession.questions).joinedload(Question.answer),
+                joinedload(PracticeSession.presentation_run),
             )
             .filter(PracticeSession.project_id == project_id)
             .order_by(PracticeSession.started_at.desc())
@@ -81,7 +84,8 @@ class SessionRepository:
             .options(
                 joinedload(PracticeSession.questions)
                 .joinedload(Question.answer)
-                .joinedload(Answer.evaluation)
+                .joinedload(Answer.evaluation),
+                joinedload(PracticeSession.presentation_run),
             )
             .filter(PracticeSession.project_id == project_id)
             .order_by(PracticeSession.id.asc())

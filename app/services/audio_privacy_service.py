@@ -132,6 +132,41 @@ class AudioPrivacyService:
 
         return purged_count, already_purged_count
 
+    def purge_presentation_run_audio(
+        self,
+        db: Session,
+        presentation_run,
+    ) -> Tuple[int, int]:
+        """
+        Tiêu hủy tệp âm thanh toàn buổi của Mode B (PresentationRun),
+        bảo toàn timing_metrics, transcript và nhận xét đánh giá.
+        """
+        if presentation_run is None or presentation_run.audio_status == "none":
+            return 0, 0
+        if presentation_run.audio_status == "purged":
+            return 0, 1
+
+        try:
+            if presentation_run.audio_path and os.path.exists(presentation_run.audio_path):
+                file_path = Path(presentation_run.audio_path)
+                file_path.unlink(missing_ok=True)
+                parent_dir = file_path.parent
+                if parent_dir.exists() and not any(parent_dir.iterdir()):
+                    parent_dir.rmdir()
+
+            presentation_run.audio_path = None
+            presentation_run.audio_status = "purged"
+            db.commit()
+            db.refresh(presentation_run)
+            logger.info(
+                f"Privacy-by-Design: Đã tiêu hủy tệp ghi âm thuyết trình Mode B của phiên #{presentation_run.session_id}."
+            )
+            return 1, 0
+        except Exception as e:
+            logger.error(f"Lỗi khi tiêu hủy file âm thanh Mode B: {e}")
+            db.rollback()
+            return 0, 0
+
 
 audio_privacy_service = AudioPrivacyService()
 

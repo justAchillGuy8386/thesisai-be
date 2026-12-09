@@ -1,5 +1,4 @@
 import logging
-import threading
 from typing import Optional
 from sqlalchemy.orm import Session
 
@@ -11,6 +10,7 @@ from app.repositories.question_repo import question_repo
 from app.repositories.session_repo import session_repo
 from app.repositories.project_repo import project_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
+from app.services.ai_worker_lock import AI_WORKER_LOCK
 from app.services.stt_service import stt_service
 from app.services.audio_analysis_service import audio_analysis_service
 from app.services.evaluation_service import evaluation_service
@@ -30,7 +30,7 @@ class AnswerProcessingPipeline:
     """
 
     def __init__(self):
-        self._worker_lock = threading.Lock()
+        self._worker_lock = AI_WORKER_LOCK
 
     def _start_job(
         self,

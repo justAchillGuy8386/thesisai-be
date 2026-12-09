@@ -383,14 +383,13 @@ Sinh viên bấm Nộp câu 1
 ---
 
 ### Phase 12 (Tùy Chọn / Mở Rộng) — Mode B: Luyện Thuyết Trình Toàn Bộ Đồ Án 🖥️
-*(Chỉ triển khai khi Mode A đã vận hành hoàn hảo và còn đủ thời gian)*
+*(Đã hoàn thành trọn vẹn 12.1 → 12.4)*
 
-#### Ý tưởng Mode B:
-- Sinh viên tải lên slide PPTX, trình chiếu trực tiếp trên web (15–20 phút).
-- Hệ thống ghi âm một luồng audio liên tục xuyên suốt buổi trình bày.
-- Ghi nhận sự kiện chuyển slide: `(slide_index, elapsed_time_ms)`.
-- Sau buổi thuyết trình: Cắt phân đoạn âm thanh tương ứng với từng slide dựa trên timestamp.
-- Đánh giá tổng thể: Phân bổ thời gian giữa các slide, sự ăn khớp giữa lời nói và nội dung slide.
+#### Tiêu chí hoàn thành:
+- [x] **12.1:** Rẽ nhánh Mode B tạo phiên không phụ thuộc Ollama, render PPTX/PDF bằng LibreOffice + `pypdfium2`, giữ đúng thứ tự kể cả slide chỉ có hình ảnh.
+- [x] **12.2:** Ghi âm liên tục 1 luồng audio + nhật ký sự kiện `(slide_index, elapsed_ms)`, giữ bản thu khi upload lỗi, tính chính xác thời lượng từng slide và mọi lượt quay lại.
+- [x] **12.3:** Chạy Whisper 1 lần trên toàn bản thu, ghép đoạn lời nói theo khoảng giao lớn nhất, dùng chung `AI_WORKER_LOCK` với Mode A, lưu transcript trước khi đánh giá và hỗ trợ retry an toàn.
+- [x] **12.4:** Báo cáo có bằng chứng 3 phần (Thời gian hiển thị ngay khi AI đang chạy, Nội dung đối chiếu slide & tài liệu đồ án kèm mốc audio nghe lại + ghi rõ thiếu bằng chứng hình ảnh, Nhận xét toàn bài về bố cục, chuyển ý, giải thích kết quả & 2–3 cải thiện).
 
 ---
 

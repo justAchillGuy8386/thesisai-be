@@ -38,6 +38,12 @@ class PracticeSession(Base):
         back_populates="session",
         cascade="all, delete-orphan",
     )
+    presentation_run = relationship(
+        "PresentationRun",
+        back_populates="session",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
     jobs = relationship(
         "ProcessingJob",
         back_populates="session",

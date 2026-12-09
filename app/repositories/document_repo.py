@@ -1,7 +1,14 @@
+from pathlib import Path
 from typing import Optional, List
 from sqlalchemy import select, func, update
 from sqlalchemy.orm import Session
 from app.models.document import Document
+
+_SLIDE_EXTENSIONS = {".pptx", ".ppt"}
+
+
+def is_slide_deck_filename(filename: Optional[str]) -> bool:
+    return Path(filename or "").suffix.lower() in _SLIDE_EXTENSIONS
 
 
 class DocumentRepository:
@@ -48,21 +55,53 @@ class DocumentRepository:
         db: Session,
         project_id: int,
         active_doc_id: int,
+        active_filename: Optional[str] = None,
     ) -> int:
         """
-        Mark all older documents in this project as archived so only the active version is queried.
+        Mark older documents in the same category as archived so uploading a slide deck
+        (.pptx/.ppt) does not archive the student's thesis report (.docx/.pdf), and vice versa.
         """
+        if active_filename is None:
+            active_doc = self.get_by_id(db, active_doc_id)
+            active_filename = active_doc.original_filename if active_doc else ""
+
+        active_is_slide = is_slide_deck_filename(active_filename)
+        others = [
+            d
+            for d in self.get_by_project_id(db, project_id, include_archived=False)
+            if d.id != active_doc_id and is_slide_deck_filename(d.original_filename) == active_is_slide
+        ]
+        if not others:
+            return 0
+
+        target_ids = [d.id for d in others]
         stmt = (
             update(Document)
-            .where(
-                Document.project_id == project_id,
-                Document.id != active_doc_id,
-            )
+            .where(Document.id.in_(target_ids))
             .values(is_archived=True)
         )
         result = db.execute(stmt)
         db.commit()
         return result.rowcount
+
+    def get_same_group_other_ids(
+        self,
+        db: Session,
+        project_id: int,
+        active_doc_id: int,
+        active_filename: Optional[str] = None,
+    ) -> List[int]:
+        """Return IDs of other documents in this project belonging to the same category (slide vs report)."""
+        if active_filename is None:
+            active_doc = self.get_by_id(db, active_doc_id)
+            active_filename = active_doc.original_filename if active_doc else ""
+        active_is_slide = is_slide_deck_filename(active_filename)
+        all_docs = self.get_by_project_id(db, project_id, include_archived=True)
+        return [
+            d.id
+            for d in all_docs
+            if d.id != active_doc_id and is_slide_deck_filename(d.original_filename) == active_is_slide
+        ]
 
     def create(
         self,

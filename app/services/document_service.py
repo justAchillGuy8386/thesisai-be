@@ -115,11 +115,12 @@ class DocumentService:
             processing_status="uploaded",
         )
 
-        # 9. Archive previous documents so only current version is active
+        # 9. Archive previous documents in the same category (slide deck vs thesis report)
         document_repo.archive_older_versions(
             db=db,
             project_id=project_id,
             active_doc_id=document.id,
+            active_filename=document.original_filename,
         )
 
         return DocumentResponse.model_validate(document)
@@ -343,11 +344,18 @@ class DocumentService:
                 embeddings=embeddings,
             )
 
-            # 5. Anti-Stale Guard: deactivate older versions' chunks
+            # 5. Anti-Stale Guard: deactivate older versions' chunks in the same document category
+            superseded_doc_ids = document_repo.get_same_group_other_ids(
+                db=db,
+                project_id=document.project_id,
+                active_doc_id=document.id,
+                active_filename=document.original_filename,
+            )
             chunk_repo.deactivate_older_chunks(
                 db=db,
                 project_id=document.project_id,
                 active_document_id=document.id,
+                target_document_ids=superseded_doc_ids,
             )
 
             # 6. Mark as ready

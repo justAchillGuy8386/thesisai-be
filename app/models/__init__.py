@@ -1,4 +1,4 @@
-﻿from app.models.user import User
+from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
@@ -8,6 +8,7 @@ from app.models.question import Question
 from app.models.answer import Answer
 from app.models.evaluation import AnswerEvaluation
 from app.models.slide_event import PresentationSlideEvent
+from app.models.presentation_run import PresentationRun
 from app.models.job import ProcessingJob
 
 __all__ = [
@@ -21,5 +22,6 @@ __all__ = [
     "Answer",
     "AnswerEvaluation",
     "PresentationSlideEvent",
+    "PresentationRun",
     "ProcessingJob",
 ]

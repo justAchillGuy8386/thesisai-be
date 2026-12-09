@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     AUTO_DELETE_RAW_DOCS: bool = True
     MAX_UPLOAD_SIZE_MB: int = 50
     MAX_AUDIO_SIZE_MB: int = 10
+    MAX_PRESENTATION_AUDIO_SIZE_MB: int = 30
+    LIBREOFFICE_PATH: str = ""
 
     @property
     def documents_dir(self) -> Path:
@@ -69,6 +71,12 @@ class Settings(BaseSettings):
     @property
     def audio_dir(self) -> Path:
         p = Path(self.STORAGE_DIR) / "uploads" / "audio"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def slides_dir(self) -> Path:
+        p = Path(self.STORAGE_DIR) / "slides"
         p.mkdir(parents=True, exist_ok=True)
         return p
 

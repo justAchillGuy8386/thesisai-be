@@ -36,10 +36,24 @@ env/
 *.swp
 *.swo
 
-# Storage uploads (files and audio stored locally outside web root)
+# Local storage (user documents, slides, audio recordings — never commit)
+/storage/
 storage/uploads/
 storage/temp/
 storage/audio_recordings/
+storage/slides/
+
+# Sensitive user documents & audio recordings anywhere in repo
+*.doc
+*.docx
+*.ppt
+*.pptx
+*.pdf
+*.webm
+*.wav
+*.mp3
+*.ogg
+*.m4a
 
 # Testing & logs
 .coverage
@@ -47,5 +61,4 @@ htmlcov/
 .pytest_cache/
 *.log
 
-ke_hoach_thesisai.md
 ke_hoach_thesisai.md

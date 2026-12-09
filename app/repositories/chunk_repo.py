@@ -42,19 +42,33 @@ class ChunkRepository:
         db: Session,
         project_id: int,
         active_document_id: int,
+        target_document_ids: Optional[List[int]] = None,
     ) -> int:
         """
         Anti-Stale Guard: Mark chunks of previously superseded documents as is_active = False.
-        Only the active document version will be queried during RAG retrieval.
+        When target_document_ids is provided, only chunks of those same-category documents
+        are deactivated (so uploading a PPTX slide deck keeps thesis report chunks active).
         """
-        stmt = (
-            update(DocumentChunk)
-            .where(
-                DocumentChunk.project_id == project_id,
-                DocumentChunk.document_id != active_document_id,
+        if target_document_ids is not None:
+            if not target_document_ids:
+                return 0
+            stmt = (
+                update(DocumentChunk)
+                .where(
+                    DocumentChunk.project_id == project_id,
+                    DocumentChunk.document_id.in_(target_document_ids),
+                )
+                .values(is_active=False)
             )
-            .values(is_active=False)
-        )
+        else:
+            stmt = (
+                update(DocumentChunk)
+                .where(
+                    DocumentChunk.project_id == project_id,
+                    DocumentChunk.document_id != active_document_id,
+                )
+                .values(is_active=False)
+            )
         result = db.execute(stmt)
         db.commit()
         return result.rowcount
