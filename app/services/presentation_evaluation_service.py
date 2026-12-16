@@ -17,7 +17,7 @@ import re
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -41,11 +41,39 @@ DISCLAIMER_TEXT = (
 )
 
 
+def _require_non_empty_text(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Trường '{field_name}' phải là chuỗi văn bản hợp lệ.")
+    cleaned = re.sub(r"\s+", " ", value).strip()
+    if not cleaned:
+        raise ValueError(f"Trường '{field_name}' không được để trống.")
+    return cleaned
+
+
 class _LLMSlideCommentSchema(BaseModel):
     slide_index: int
     alignment_status: Literal["aligned", "partial", "off_slide", "limited_evidence"]
     comment: str
     suggestion: str
+
+    @field_validator("slide_index", mode="before")
+    @classmethod
+    def _validate_slide_index(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("slide_index phải là số nguyên dương.")
+        return value
+
+    @field_validator("alignment_status", mode="before")
+    @classmethod
+    def _normalize_alignment_status(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("comment", "suggestion", mode="before")
+    @classmethod
+    def _validate_text_fields(cls, value: Any, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
 
 
 class _LLMSlideBatchEvalSchema(BaseModel):
@@ -53,12 +81,43 @@ class _LLMSlideBatchEvalSchema(BaseModel):
 
 
 class _LLMHolisticEvalSchema(BaseModel):
-    overall_score: float = Field(ge=0.0, le=10.0)
+    overall_score: float = Field(ge=0.0, le=10.0, allow_inf_nan=False)
     structure_feedback: str
     transition_feedback: str
     results_explanation_feedback: str
     overall_summary: str
     improvements: List[str] = Field(min_length=2, max_length=3)
+
+    @field_validator("overall_score", mode="before")
+    @classmethod
+    def _validate_overall_score(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("overall_score phải là giá trị số hợp lệ trong thang 0.0–10.0.")
+        score = float(value)
+        if not math.isfinite(score):
+            raise ValueError("overall_score phải là số hữu hạn.")
+        return score
+
+    @field_validator(
+        "structure_feedback",
+        "transition_feedback",
+        "results_explanation_feedback",
+        "overall_summary",
+        mode="before",
+    )
+    @classmethod
+    def _validate_holistic_text(cls, value: Any, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator("improvements", mode="before")
+    @classmethod
+    def _validate_improvements(cls, value: Any) -> List[str]:
+        if not isinstance(value, list):
+            raise ValueError("improvements phải là danh sách chuỗi.")
+        cleaned: List[str] = []
+        for item in value:
+            cleaned.append(_require_non_empty_text(item, "improvements"))
+        return cleaned
 
 
 class PresentationEvaluationService:
@@ -166,7 +225,7 @@ class PresentationEvaluationService:
                 "audio_end_ms": audio_end_ms,
                 "evidence_status": "grounded" if has_text else "image_only_insufficient_visual_evidence",
                 "evidence_note": None if has_text else IMAGE_ONLY_EVIDENCE_NOTE,
-                "alignment_status": "limited_evidence" if not has_text else "aligned",
+                "alignment_status": None,
                 "comment": "",
                 "suggestion": "",
                 "thesis_citations": cites,
@@ -208,39 +267,29 @@ class PresentationEvaluationService:
         for start in range(0, len(llm_targets), self.BATCH_SIZE):
             batch = llm_targets[start : start + self.BATCH_SIZE]
             llm_comments = self._call_ollama_slide_batch(project_title, batch)
-            by_idx = {int(c.get("slide_index", 0)): c for c in llm_comments}
+            by_idx = {int(c["slide_index"]): c for c in llm_comments}
 
             for target in batch:
                 idx = target["slide_index"]
                 rec = base_records[idx]
                 got = by_idx.get(idx)
-                if got:
-                    raw_status = str(got.get("alignment_status") or "partial").strip().lower()
-                    if not rec["has_slide_text"]:
-                        # Strictly preserve honest evidence status on image-only slides
-                        rec["alignment_status"] = "limited_evidence"
-                    elif raw_status in ("aligned", "partial", "off_slide", "limited_evidence"):
-                        rec["alignment_status"] = raw_status
-                    else:
-                        rec["alignment_status"] = "partial"
-                    rec["comment"] = self._clean_text(str(got.get("comment") or ""))
-                    rec["suggestion"] = self._clean_text(str(got.get("suggestion") or ""))
+                if got is None:
+                    raise ValueError(f"Thiếu kết quả đánh giá hợp lệ từ AI cho Slide {idx}.")
 
-                if not rec["comment"]:
-                    if rec["has_slide_text"]:
-                        rec["comment"] = (
-                            f"Tại Slide {idx} ({self._fmt_ms(rec['audio_start_ms'])}), sinh viên đã trình bày "
-                            f"{rec['word_count']} từ trong {rec['duration_seconds']:.0f}s."
-                        )
-                    else:
-                        rec["comment"] = (
-                            f"Tại Slide {idx} ({self._fmt_ms(rec['audio_start_ms'])}), sinh viên đã giải thích "
-                            f"{rec['word_count']} từ; do slide chỉ có hình ảnh nên chưa đủ văn bản để đối chiếu trực tiếp nội dung hình."
-                        )
-                if not rec["suggestion"]:
-                    rec["suggestion"] = f"Tóm tắt ngắn gọn thông điệp chính trước khi chuyển tiếp từ Slide {idx}."
+                if not rec["has_slide_text"]:
+                    # Strictly preserve honest evidence status on image-only slides
+                    rec["alignment_status"] = "limited_evidence"
+                else:
+                    rec["alignment_status"] = got["alignment_status"]
+                rec["comment"] = got["comment"]
+                rec["suggestion"] = got["suggestion"]
 
         slide_feedback = [base_records[idx] for idx in range(1, total_slides + 1)]
+        for rec in slide_feedback:
+            if not rec.get("alignment_status") or not rec.get("comment"):
+                raise ValueError(
+                    f"Kết quả đánh giá cho Slide {rec['slide_index']} chưa đầy đủ căn cứ."
+                )
 
         # 6. Holistic presentation evaluation (structure, transitions, results explanation, 2-3 improvements)
         holistic = self._call_ollama_holistic(
@@ -310,8 +359,22 @@ class PresentationEvaluationService:
             num_predict=1800,
         )
         parsed = self._parse_json_dict(raw)
-        slides = parsed.get("slides")
-        return [s for s in slides if isinstance(s, dict)] if isinstance(slides, list) else []
+        try:
+            validated = _LLMSlideBatchEvalSchema.model_validate(parsed)
+        except ValidationError as exc:
+            raise ValueError(
+                f"Phản hồi đánh giá từng slide từ AI không đúng cấu trúc: {exc.errors()[0].get('msg', exc)}"
+            ) from exc
+
+        expected = sorted(int(item["slide_index"]) for item in batch)
+        received = sorted(item.slide_index for item in validated.slides)
+        if received != expected:
+            raise ValueError(
+                f"Kết quả đánh giá từng slide thiếu, thừa hoặc trùng mã slide "
+                f"(kỳ vọng {expected}, nhận được {received})."
+            )
+
+        return [item.model_dump() for item in validated.slides]
 
     def _call_ollama_holistic(
         self,
@@ -372,39 +435,16 @@ class PresentationEvaluationService:
             num_predict=1400,
         )
         parsed = self._parse_json_dict(raw)
-
-        score_raw = parsed.get("overall_score", 6.5)
         try:
-            score = max(0.0, min(10.0, round(float(score_raw), 1)))
-        except (TypeError, ValueError):
-            score = 6.5
+            validated = _LLMHolisticEvalSchema.model_validate(parsed)
+        except ValidationError as exc:
+            raise ValueError(
+                f"Phản hồi đánh giá tổng thể từ AI không hợp lệ hoặc thiếu điểm: {exc.errors()[0].get('msg', exc)}"
+            ) from exc
 
-        improvements_raw = parsed.get("improvements")
-        improvements = (
-            [self._clean_text(str(x)) for x in improvements_raw if str(x).strip()][:3]
-            if isinstance(improvements_raw, list)
-            else []
-        )
-        if len(improvements) < 2:
-            improvements = [
-                "Phân bổ lại thời gian hợp lý hơn giữa phần mở đầu, thiết kế kỹ thuật và kết quả thực nghiệm.",
-                "Bổ sung câu chuyển ý ngắn gọn giữa các slide để hội đồng dễ theo dõi mạch lập luận.",
-            ]
-
-        return {
-            "overall_score": score,
-            "structure_feedback": self._clean_text(str(parsed.get("structure_feedback") or ""))
-            or "Bố cục buổi thuyết trình đã bám theo tiến trình các slide đã chuẩn bị.",
-            "transition_feedback": self._clean_text(str(parsed.get("transition_feedback") or ""))
-            or "Cần thêm câu kết nối ngắn khi chuyển giữa các phần nội dung chính.",
-            "results_explanation_feedback": self._clean_text(
-                str(parsed.get("results_explanation_feedback") or "")
-            )
-            or "Cần nhấn mạnh rõ hơn kết quả thực nghiệm, số liệu đánh giá và hạn chế của đề tài.",
-            "overall_summary": self._clean_text(str(parsed.get("overall_summary") or ""))
-            or "Buổi thuyết trình hoàn thành mạch trình bày cơ bản; cần tinh chỉnh thêm nhịp thời gian và nhấn mạnh kết quả.",
-            "improvements": improvements,
-        }
+        data = validated.model_dump()
+        data["overall_score"] = round(float(validated.overall_score), 1)
+        return data
 
     def _post_ollama_chat(
         self,
@@ -620,21 +660,25 @@ class PresentationEvaluationService:
     @staticmethod
     def _parse_json_dict(raw: str) -> Dict[str, Any]:
         text = (raw or "").strip()
+        if not text:
+            raise ValueError("Mô hình AI trả về phản hồi rỗng.")
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
             text = re.sub(r"\s*```$", "", text)
         try:
             obj = json.loads(text)
-            return obj if isinstance(obj, dict) else {}
+            if isinstance(obj, dict):
+                return obj
         except json.JSONDecodeError:
             m = re.search(r"\{.*\}", text, re.DOTALL)
             if m:
                 try:
                     obj = json.loads(m.group(0))
-                    return obj if isinstance(obj, dict) else {}
+                    if isinstance(obj, dict):
+                        return obj
                 except json.JSONDecodeError:
                     pass
-            return {}
+        raise ValueError("Phản hồi từ mô hình AI không phải đối tượng JSON hợp lệ (có thể bị cắt dở).")
 
     @staticmethod
     def _clean_text(text: str) -> str:

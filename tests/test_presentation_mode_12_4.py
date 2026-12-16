@@ -373,7 +373,464 @@ def test_mode_b_evidence_based_report_end_to_end():
         db.close()
 
 
+def _make_valid_slide_batch_json():
+    return json.dumps(
+        {
+            "slides": [
+                {
+                    "slide_index": 1,
+                    "alignment_status": "aligned",
+                    "comment": "Tại Slide 1 (0:01), sinh viên trình bày rõ mục tiêu hệ thống.",
+                    "suggestion": "Nhấn mạnh thêm đóng góp chính trước khi chuyển slide.",
+                },
+                {
+                    "slide_index": 2,
+                    "alignment_status": "partial",
+                    "comment": "Tại Slide 2 (0:20), sinh viên nêu kiến trúc nhưng lướt qua số liệu đánh giá.",
+                    "suggestion": "Nêu rõ chỉ số độ trễ và số người dùng kiểm thử.",
+                },
+            ]
+        },
+        ensure_ascii=False,
+    )
+
+
+def _make_valid_holistic_json(score=6.5):
+    return json.dumps(
+        {
+            "overall_score": score,
+            "structure_feedback": "Bố cục đi đúng trình tự từ mục tiêu sang kiến trúc.",
+            "transition_feedback": "Chuyển ý giữa Slide 1 và Slide 2 rõ ràng.",
+            "results_explanation_feedback": "Cần bổ sung thêm số liệu kiểm thử định lượng ở Slide 2.",
+            "overall_summary": "Bài thuyết trình đạt mức trung bình khá, rõ ý chính.",
+            "improvements": [
+                "Trình bày thêm số liệu thực nghiệm tại Slide 2.",
+                "Tóm tắt ngắn gọn thông điệp chốt trước khi kết thúc.",
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_mode_b_b1_rejects_malformed_llm_outputs_without_fake_scores():
+    """
+    B1 (P0): Verify truncated JSON, empty objects, missing/wrong-type/out-of-range scores,
+    missing/duplicate/extra slide IDs all raise ValueError instead of fabricating 6.5 / 'aligned',
+    while a genuine AI score of 6.5 is preserved accurately.
+    """
+    db = TestingSessionLocal()
+    orig_embed = embedding_service.embed_batch
+    orig_ollama = presentation_evaluation_service._post_ollama_chat
+    embedding_service.embed_batch = lambda texts, batch_size=16: [
+        embedding_service._fallback_embedding(t) for t in texts
+    ]
+
+    try:
+        student = User(
+            email="b1_unit_student@student.edu.vn",
+            name="B1 Unit Student",
+            role="student",
+            password_hash=hash_password("password123"),
+            is_active=True,
+        )
+        db.add(student)
+        db.commit()
+        db.refresh(student)
+
+        project = ThesisProject(
+            student_id=student.id,
+            title="Hệ thống Phân tích Dữ liệu Học tập",
+            topic="Khoa học máy tính",
+            status="IN_PROGRESS",
+        )
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+
+        session_obj = PracticeSession(
+            project_id=project.id,
+            mode="full_presentation",
+            status="in_progress",
+            knowledge_profile_version=1,
+        )
+        db.add(session_obj)
+        db.commit()
+        db.refresh(session_obj)
+
+        run = PresentationRun(
+            session_id=session_obj.id,
+            document_filename="B1_Unit.pptx",
+            document_version=1,
+            total_slides=2,
+            slides_manifest=[
+                {"slide_index": 1, "title": "Mục tiêu", "has_text": True, "text_preview": "Xây dựng hệ thống phân tích học tập.", "image_rel_path": "s1.png"},
+                {"slide_index": 2, "title": "Kiến trúc", "has_text": True, "text_preview": "FastAPI, PostgreSQL và mô hình dự báo.", "image_rel_path": "s2.png"},
+            ],
+            audio_status="active",
+            processing_status="evaluating",
+            transcript="Em xin giới thiệu mục tiêu xây dựng hệ thống phân tích dữ liệu học tập. Ở slide hai là kiến trúc FastAPI kết hợp PostgreSQL.",
+            timing_metrics={
+                "total_duration_ms": 40000,
+                "total_duration_seconds": 40.0,
+                "total_slides": 2,
+                "visited_slides_count": 2,
+                "total_visits": 2,
+                "skipped_slides": [],
+                "revisited_slides": [],
+                "visits": [],
+                "per_slide": [],
+            },
+            slide_transcripts=[
+                {
+                    "slide_index": 1,
+                    "skipped": False,
+                    "total_duration_seconds": 20.0,
+                    "visit_count": 1,
+                    "word_count": 14,
+                    "full_text": "Em xin giới thiệu mục tiêu xây dựng hệ thống phân tích dữ liệu học tập.",
+                    "visits": [{"visit_index": 1, "start_ms": 1000, "end_ms": 18000, "text": "Em xin giới thiệu mục tiêu xây dựng hệ thống phân tích dữ liệu học tập."}],
+                },
+                {
+                    "slide_index": 2,
+                    "skipped": False,
+                    "total_duration_seconds": 20.0,
+                    "visit_count": 1,
+                    "word_count": 12,
+                    "full_text": "Ở slide hai là kiến trúc FastAPI kết hợp PostgreSQL cho xử lý dữ liệu.",
+                    "visits": [{"visit_index": 2, "start_ms": 20000, "end_ms": 38000, "text": "Ở slide hai là kiến trúc FastAPI kết hợp PostgreSQL cho xử lý dữ liệu."}],
+                },
+            ],
+            speech_metrics={"speaking_rate_wpm": 125.0, "hesitation_pauses_count": 1},
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+
+        def _make_mock(slide_raw: str, holistic_raw: str):
+            def _mock(system_prompt, user_prompt, schema, num_predict):
+                if "slides" in (schema.get("properties") or {}):
+                    return slide_raw
+                return holistic_raw
+            return _mock
+
+        valid_slides = _make_valid_slide_batch_json()
+        valid_holistic_65 = _make_valid_holistic_json(score=6.5)
+
+        malformed_cases = [
+            ("truncated_slide_json", '{"slides":', '{"overall_score":'),
+            ("empty_slide_object", "{}", valid_holistic_65),
+            (
+                "missing_slide_id",
+                json.dumps(
+                    {
+                        "slides": [
+                            {
+                                "slide_index": 1,
+                                "alignment_status": "aligned",
+                                "comment": "Slide 1 ổn.",
+                                "suggestion": "Thêm ví dụ.",
+                            }
+                        ]
+                    }
+                ),
+                valid_holistic_65,
+            ),
+            (
+                "duplicate_slide_id",
+                json.dumps(
+                    {
+                        "slides": [
+                            {
+                                "slide_index": 1,
+                                "alignment_status": "aligned",
+                                "comment": "Slide 1 lần 1.",
+                                "suggestion": "Thêm ví dụ.",
+                            },
+                            {
+                                "slide_index": 1,
+                                "alignment_status": "partial",
+                                "comment": "Slide 1 bị trùng.",
+                                "suggestion": "Thêm số liệu.",
+                            },
+                        ]
+                    }
+                ),
+                valid_holistic_65,
+            ),
+            (
+                "extra_slide_id",
+                json.dumps(
+                    {
+                        "slides": [
+                            {
+                                "slide_index": 1,
+                                "alignment_status": "aligned",
+                                "comment": "Slide 1 ổn.",
+                                "suggestion": "Thêm ví dụ.",
+                            },
+                            {
+                                "slide_index": 2,
+                                "alignment_status": "partial",
+                                "comment": "Slide 2 ổn.",
+                                "suggestion": "Thêm số liệu.",
+                            },
+                            {
+                                "slide_index": 99,
+                                "alignment_status": "aligned",
+                                "comment": "Slide thừa.",
+                                "suggestion": "Bỏ đi.",
+                            },
+                        ]
+                    }
+                ),
+                valid_holistic_65,
+            ),
+            ("truncated_holistic_json", valid_slides, '{"overall_score":'),
+            ("empty_holistic_object", valid_slides, "{}"),
+            (
+                "missing_overall_score",
+                valid_slides,
+                json.dumps(
+                    {
+                        "structure_feedback": "Tốt",
+                        "transition_feedback": "Tốt",
+                        "results_explanation_feedback": "Tốt",
+                        "overall_summary": "Tốt",
+                        "improvements": ["Cải thiện 1", "Cải thiện 2"],
+                    }
+                ),
+            ),
+            ("string_overall_score", valid_slides, _make_valid_holistic_json(score="6.5")),
+            ("non_numeric_overall_score", valid_slides, _make_valid_holistic_json(score="khá")),
+            ("bool_overall_score", valid_slides, _make_valid_holistic_json(score=True)),
+            ("null_overall_score", valid_slides, _make_valid_holistic_json(score=None)),
+            ("negative_overall_score", valid_slides, _make_valid_holistic_json(score=-0.5)),
+            ("above_ten_overall_score", valid_slides, _make_valid_holistic_json(score=10.5)),
+            (
+                "too_few_improvements",
+                valid_slides,
+                json.dumps(
+                    {
+                        "overall_score": 7.0,
+                        "structure_feedback": "Tốt",
+                        "transition_feedback": "Tốt",
+                        "results_explanation_feedback": "Tốt",
+                        "overall_summary": "Tốt",
+                        "improvements": ["Chỉ có 1 ý"],
+                    }
+                ),
+            ),
+        ]
+
+        for case_name, slide_raw, holistic_raw in malformed_cases:
+            presentation_evaluation_service._post_ollama_chat = _make_mock(slide_raw, holistic_raw)
+            raised_value_error = False
+            try:
+                presentation_evaluation_service.evaluate_presentation(
+                    db=db,
+                    session_id=session_obj.id,
+                    project_id=project.id,
+                    run=run,
+                )
+            except ValueError as err:
+                assert str(err).strip(), f"Empty error message for case {case_name}"
+                raised_value_error = True
+            assert raised_value_error, f"Expected ValueError for malformed case: {case_name}"
+
+        # Legitimate AI score of 6.5 MUST be preserved accurately
+        presentation_evaluation_service._post_ollama_chat = _make_mock(
+            valid_slides, valid_holistic_65
+        )
+        ok_result = presentation_evaluation_service.evaluate_presentation(
+            db=db,
+            session_id=session_obj.id,
+            project_id=project.id,
+            run=run,
+        )
+        assert ok_result["holistic"]["overall_score"] == 6.5
+        by_slide = {s["slide_index"]: s for s in ok_result["slide_feedback"]}
+        assert by_slide[1]["alignment_status"] == "aligned"
+        assert by_slide[2]["alignment_status"] == "partial"
+        print("PASS: B1 strict validation rejected all 15 malformed cases and preserved genuine 6.5 score.")
+    finally:
+        embedding_service.embed_batch = orig_embed
+        presentation_evaluation_service._post_ollama_chat = orig_ollama
+        db.close()
+
+
+def test_mode_b_b1_pipeline_marks_failed_preserves_transcript_and_retries_without_whisper():
+    """
+    B1 (P0) end-to-end: When Ollama returns truncated JSON during Mode B evaluation,
+    pipeline marks processing_status='failed' (no fake 6.5 score, no fake completed session),
+    preserves timing + saved transcript, and retrying after AI recovers completes WITHOUT
+    invoking Whisper a second time.
+    """
+    import app.services.presentation_processing_pipeline as ppp_mod
+
+    db = TestingSessionLocal()
+    orig_storage = settings.STORAGE_DIR
+    orig_transcribe = stt_service.transcribe_audio
+    orig_analyze = audio_analysis_service.analyze_speech
+    orig_embed = embedding_service.embed_batch
+    orig_ollama = presentation_evaluation_service._post_ollama_chat
+    orig_session_local = ppp_mod.SessionLocal
+
+    ppp_mod.SessionLocal = TestingSessionLocal
+    embedding_service.embed_batch = lambda texts, batch_size=16: [
+        embedding_service._fallback_embedding(t) for t in texts
+    ]
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="thesisai_b1_retry_") as tmp_dir:
+            settings.STORAGE_DIR = tmp_dir
+
+            student = User(
+                email="b1_e2e_student@student.edu.vn",
+                name="B1 E2E Student",
+                role="student",
+                password_hash=hash_password("password123"),
+                is_active=True,
+            )
+            db.add(student)
+            db.commit()
+            db.refresh(student)
+
+            project = ThesisProject(
+                student_id=student.id,
+                title="Đồ án Kiểm chứng B1 Mode B",
+                topic="Kỹ thuật phần mềm",
+                status="IN_PROGRESS",
+            )
+            db.add(project)
+            db.commit()
+            db.refresh(project)
+
+            session_obj = PracticeSession(
+                project_id=project.id,
+                mode="full_presentation",
+                status="in_progress",
+                knowledge_profile_version=1,
+            )
+            db.add(session_obj)
+            db.commit()
+            db.refresh(session_obj)
+
+            run = PresentationRun(
+                session_id=session_obj.id,
+                document_filename="B1_Slide.pptx",
+                document_version=1,
+                total_slides=2,
+                slides_manifest=[
+                    {"slide_index": 1, "title": "Mục tiêu", "has_text": True, "text_preview": "Giới thiệu mục tiêu đề tài.", "image_rel_path": "s1.png"},
+                    {"slide_index": 2, "title": "Kiến trúc", "has_text": True, "text_preview": "Kiến trúc hệ thống và kết quả.", "image_rel_path": "s2.png"},
+                ],
+                audio_status="none",
+                processing_status="ready_to_record",
+            )
+            db.add(run)
+            db.commit()
+
+            headers_student = {
+                "Authorization": f"Bearer {create_access_token({'sub': str(student.id), 'role': 'student'})}"
+            }
+
+            whisper_calls = {"count": 0}
+
+            def _mock_stt(audio_path, language="vi", initial_prompt=None):
+                whisper_calls["count"] += 1
+                return {
+                    "full_text": (
+                        "Em xin trình bày mục tiêu xây dựng hệ thống hỗ trợ sinh viên bảo vệ đồ án tốt nghiệp. "
+                        "Ở slide hai em giới thiệu kiến trúc FastAPI kết hợp PostgreSQL và mô hình cục bộ."
+                    ),
+                    "duration": 42.0,
+                    "segments": [
+                        {"start": 1.0, "end": 18.0, "text": "Em xin trình bày mục tiêu xây dựng hệ thống hỗ trợ sinh viên bảo vệ đồ án tốt nghiệp."},
+                        {"start": 20.5, "end": 40.0, "text": "Ở slide hai em giới thiệu kiến trúc FastAPI kết hợp PostgreSQL và mô hình cục bộ."},
+                    ],
+                }
+
+            stt_service.transcribe_audio = _mock_stt
+            audio_analysis_service.analyze_speech = lambda audio_path, transcript: {
+                "speaking_rate_wpm": 130.0,
+                "hesitation_pauses_count": 1,
+                "fluency_score": 8.0,
+            }
+
+            # Step 1: Ollama returns truncated JSON -> MUST fail cleanly with NO fake score
+            presentation_evaluation_service._post_ollama_chat = (
+                lambda system_prompt, user_prompt, schema, num_predict: '{"slides":'
+            )
+
+            fake_webm = b"\x1a\x45\xdf\xa3" + b"C" * 2048
+            events_payload = json.dumps(
+                [
+                    {"slide_index": 1, "elapsed_ms": 0},
+                    {"slide_index": 2, "elapsed_ms": 20000},
+                ]
+            )
+            res_sub = client.post(
+                f"/api/practice/sessions/{session_obj.id}/presentation/submit",
+                headers=headers_student,
+                files={"file": ("pres_b1.webm", io.BytesIO(fake_webm), "audio/webm")},
+                data={"events_json": events_payload, "duration_seconds": "42"},
+            )
+            assert res_sub.status_code == 200
+            assert whisper_calls["count"] == 1
+
+            res_failed = client.get(
+                f"/api/practice/sessions/{session_obj.id}/presentation/report",
+                headers=headers_student,
+            )
+            assert res_failed.status_code == 200
+            failed_rep = res_failed.json()
+            assert failed_rep["status"] == "in_progress"
+            failed_pres = failed_rep["presentation"]
+            assert failed_pres["processing_status"] == "failed"
+            assert failed_pres["evaluation"] is None
+            assert failed_pres["error_message"]
+            assert failed_pres["transcript"]
+            assert failed_pres["timing_metrics"]["total_duration_seconds"] == 42.0
+
+            # Step 2: Ollama recovers and returns a genuine 6.5 score -> retry skips Whisper!
+            def _mock_ollama_ok(system_prompt, user_prompt, schema, num_predict):
+                if "slides" in (schema.get("properties") or {}):
+                    return _make_valid_slide_batch_json()
+                return _make_valid_holistic_json(score=6.5)
+
+            presentation_evaluation_service._post_ollama_chat = _mock_ollama_ok
+
+            res_retry = client.post(
+                f"/api/practice/sessions/{session_obj.id}/presentation/retry",
+                headers=headers_student,
+            )
+            assert res_retry.status_code == 200
+            assert res_retry.json()["reused_saved_transcript"] is True
+            assert whisper_calls["count"] == 1  # Whisper MUST NOT run again!
+
+            res_ok = client.get(
+                f"/api/practice/sessions/{session_obj.id}/presentation/report",
+                headers=headers_student,
+            )
+            assert res_ok.status_code == 200
+            ok_rep = res_ok.json()
+            assert ok_rep["status"] == "completed"
+            assert ok_rep["presentation"]["processing_status"] == "completed"
+            assert ok_rep["presentation"]["evaluation"]["holistic"]["overall_score"] == 6.5
+            print("PASS: B1 pipeline failed honestly on truncated JSON and retried cleanly without re-running Whisper.")
+    finally:
+        settings.STORAGE_DIR = orig_storage
+        stt_service.transcribe_audio = orig_transcribe
+        audio_analysis_service.analyze_speech = orig_analyze
+        embedding_service.embed_batch = orig_embed
+        presentation_evaluation_service._post_ollama_chat = orig_ollama
+        ppp_mod.SessionLocal = orig_session_local
+        db.close()
+
+
 if __name__ == "__main__":
     test_mode_b_evidence_based_report_end_to_end()
-    print("\nALL PHASE 12.4 ACCEPTANCE TESTS PASSED!")
+    test_mode_b_b1_rejects_malformed_llm_outputs_without_fake_scores()
+    test_mode_b_b1_pipeline_marks_failed_preserves_transcript_and_retries_without_whisper()
+    print("\nALL PHASE 12.4 + B1 ACCEPTANCE TESTS PASSED!")
 

@@ -285,6 +285,7 @@ class PresentationProcessingPipeline:
 
             # --- Stage 3: Evaluation stage hook (Phase 12.4) ---
             run.processing_status = "evaluating"
+            run.evaluation_json = None
             db.commit()
             active_job = self._start_job(db, session_id, "presentation_evaluation")
             self._run_evaluation_stage(db=db, session_id=session_id, run=run)
