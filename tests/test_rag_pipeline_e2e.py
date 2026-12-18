@@ -13,13 +13,6 @@ import os
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi.testclient import TestClient
-
-from app.main import app
-from app.db.session import get_db
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -33,37 +26,10 @@ from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.services.rag_retriever import rag_retriever
 from app.services.document_service import document_service
 
-# Setup in-memory SQLite DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-# Create tables
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
-ProjectKnowledgeProfile.__table__.create(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-
-from app.db import session as db_session_module
-db_session_module.SessionLocal = TestingSessionLocal
-
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_auto_trigger_knowledge_profile():
@@ -344,12 +310,19 @@ def test_rag_api_endpoints():
 
 
 if __name__ == "__main__":
+    from tests.conftest import run_standalone_tests
+
     print("==================================================")
     print("RUNNING BƯỚC 6.3 TESTS: RAG PIPELINE & CITATION VERIFICATION")
     print("==================================================")
-    test_auto_trigger_knowledge_profile()
-    test_rag_query_with_citations()
-    test_rag_api_endpoints()
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_auto_trigger_knowledge_profile,
+            test_rag_query_with_citations,
+            test_rag_api_endpoints,
+        ],
+    )
     print("\n==================================================")
     print(" ALL STEP 6.3 RAG PIPELINE TESTS PASSED!")
     print("==================================================")

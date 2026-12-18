@@ -15,13 +15,6 @@ import os
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi.testclient import TestClient
-
-from app.main import app
-from app.db.session import get_db
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -36,37 +29,10 @@ from app.schemas.knowledge_profile import (
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.services.knowledge_profile_service import knowledge_profile_service
 
-# Setup in-memory SQLite DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-# Create tables
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
-ProjectKnowledgeProfile.__table__.create(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-
-from app.db import session as db_session_module
-db_session_module.SessionLocal = TestingSessionLocal
-
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_schema_validation():
@@ -334,12 +300,19 @@ def test_knowledge_profile_api():
 
 
 if __name__ == "__main__":
+    from tests.conftest import run_standalone_tests
+
     print("==================================================")
     print("RUNNING BƯỚC 6.2 TESTS: PROJECT KNOWLEDGE PROFILE")
     print("==================================================")
-    test_schema_validation()
-    test_service_synthesis()
-    test_knowledge_profile_api()
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_schema_validation,
+            test_service_synthesis,
+            test_knowledge_profile_api,
+        ],
+    )
     print("\n==================================================")
     print(" ALL STEP 6.2 KNOWLEDGE PROFILE TESTS PASSED!")
     print("==================================================")

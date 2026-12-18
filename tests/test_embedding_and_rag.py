@@ -16,10 +16,6 @@ import math
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -29,19 +25,9 @@ from app.services.embedding_service import embedding_service
 from app.repositories.chunk_repo import chunk_repo
 from app.services.rag_retriever import rag_retriever, RetrievedChunk
 
-# Setup in-memory SQLite DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
 
 
 def test_embedding_service_unit():
@@ -307,12 +293,19 @@ def test_rag_retrieval_and_scoping():
 
 
 if __name__ == "__main__":
+    from tests.conftest import run_standalone_tests
+
     print("==================================================")
     print("RUNNING BƯỚC 6.1 TESTS: VECTOR EMBEDDING & RAG RETRIEVER")
     print("==================================================")
-    test_embedding_service_unit()
-    test_chunk_repo_vector_storage()
-    test_rag_retrieval_and_scoping()
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_embedding_service_unit,
+            test_chunk_repo_vector_storage,
+            test_rag_retrieval_and_scoping,
+        ],
+    )
     print("\n==================================================")
     print(" ALL STEP 6.1 EMBEDDING & RAG TESTS PASSED!")
     print("==================================================")

@@ -12,17 +12,13 @@ Validates:
 import sys
 import os
 import io
+import shutil
+import tempfile
 
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi.testclient import TestClient
-
-from app.main import app
-from app.db.session import get_db
+from app.core.config import settings
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -32,42 +28,22 @@ from app.models.session import PracticeSession
 from app.models.question import Question
 from app.models.answer import Answer
 from app.core.security import hash_password, create_access_token
+from app.services.answer_processing_pipeline import answer_processing_pipeline
 
-# Setup in-memory SQLite DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-# Create tables
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
-ProjectKnowledgeProfile.__table__.create(bind=test_engine)
-PracticeSession.__table__.create(bind=test_engine)
-Question.__table__.create(bind=test_engine)
-Answer.__table__.create(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_audio_answer_submission_and_retrieval():
     print("\n--- 1. Integration Test: Audio Answer Submission & Fast Response ---")
     db = TestingSessionLocal()
+    orig_storage = settings.STORAGE_DIR
+    orig_process = answer_processing_pipeline.process_answer
+    tmp_dir = tempfile.mkdtemp(prefix="thesisai_8_1_audio_")
+    settings.STORAGE_DIR = tmp_dir
+    answer_processing_pipeline.process_answer = lambda *args, **kwargs: None
     try:
         # Create student 1 (Owner) and student 2 (Attacker)
         s1 = User(
@@ -240,14 +216,19 @@ def test_audio_answer_submission_and_retrieval():
         print("PASS: Non-existent question returned 404 Not Found.")
 
     finally:
+        settings.STORAGE_DIR = orig_storage
+        answer_processing_pipeline.process_answer = orig_process
         db.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
+    from tests.conftest import run_standalone_tests
+
     print("==================================================")
     print("RUNNING STEP 8.1 TESTS: AUDIO UPLOAD API & ANSWER REPO")
     print("==================================================")
-    test_audio_answer_submission_and_retrieval()
+    run_standalone_tests(sys.modules[__name__], [test_audio_answer_submission_and_retrieval])
     print("\n==================================================")
     print(" ALL STEP 8.1 AUDIO UPLOAD TESTS PASSED!")
     print("==================================================")

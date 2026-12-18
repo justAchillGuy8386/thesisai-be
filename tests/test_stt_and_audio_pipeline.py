@@ -14,10 +14,6 @@ import soundfile as sf
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -33,25 +29,9 @@ from app.services.stt_service import stt_service
 from app.services.answer_processing_pipeline import answer_processing_pipeline
 from app.repositories.answer_repo import answer_repo
 
-# Setup in-memory SQLite DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-# Create tables
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
-ProjectKnowledgeProfile.__table__.create(bind=test_engine)
-PracticeSession.__table__.create(bind=test_engine)
-Question.__table__.create(bind=test_engine)
-Answer.__table__.create(bind=test_engine)
-AnswerEvaluation.__table__.create(bind=test_engine)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
 
 
 def create_synthetic_wav_file(duration_sec=5.0, sample_rate=16000) -> str:
@@ -236,12 +216,19 @@ def test_answer_processing_pipeline_lifecycle():
 
 
 if __name__ == "__main__":
+    from tests.conftest import run_standalone_tests
+
     print("==================================================")
     print("RUNNING STEP 8.2 TESTS: STT & AUDIO ANALYSIS PIPELINE")
     print("==================================================")
-    test_audio_analysis_service()
-    test_stt_transcription_service()
-    test_answer_processing_pipeline_lifecycle()
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_audio_analysis_service,
+            test_stt_transcription_service,
+            test_answer_processing_pipeline_lifecycle,
+        ],
+    )
     print("\n==================================================")
     print(" ALL STEP 8.2 STT & AUDIO PIPELINE TESTS PASSED!")
     print("==================================================")

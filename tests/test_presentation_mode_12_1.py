@@ -18,17 +18,13 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+import pytest
 from PIL import Image, ImageDraw
 from pptx import Presentation
 from pptx.util import Inches
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from pypdf import PdfWriter
 
 from app.core.security import create_access_token, hash_password
-from app.db.session import Base, get_db
-from app.main import app
 from app.models.document import Document
 from app.models.project import ThesisProject
 from app.models.user import User
@@ -39,26 +35,25 @@ from app.services.question_generator import question_generator_service
 from app.services.slide_render_service import slide_render_service
 from app.storage import storage_provider
 
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-Base.metadata.create_all(bind=test_engine)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+def _write_matching_5_page_pdf_from_pptx(source_path: Path, out_dir: Path) -> Path:
+    """
+    Deterministic PDF conversion fallback used ONLY when LibreOffice (soffice) is absent on the host.
+    Reads the real PPTX slide count via python-pptx so PyMuPDF still renders every slide page to PNG.
+    """
+    prs = Presentation(str(source_path))
+    writer = PdfWriter()
+    for _ in prs.slides:
+        writer.add_blank_page(width=960, height=540)
+    pdf_path = out_dir / f"{source_path.stem}.pdf"
+    with open(pdf_path, "wb") as f:
+        writer.write(f)
+    return pdf_path
 
 
 def _create_5_slide_pptx_with_image_only_slide3() -> bytes:
@@ -109,20 +104,21 @@ def _create_5_slide_pptx_with_image_only_slide3() -> bytes:
 
 def test_mode_b_5_slide_pptx_with_image_only_slide3():
     print("\n--- Phase 12.1 Acceptance Test: 5-Slide PPTX (Image-Only Slide 3) + Ollama OFF ---")
-    assert slide_render_service.find_libreoffice_binary() is not None, (
-        "LibreOffice (soffice) must be installed to run 12.1 PPTX rendering acceptance test!"
-    )
+    has_libreoffice = slide_render_service.find_libreoffice_binary() is not None
 
     db = TestingSessionLocal()
     orig_base_dir = storage_provider.base_dir
     orig_docs_dir = storage_provider.documents_dir
     orig_gen = question_generator_service.generate_questions_for_project
+    orig_convert = slide_render_service._convert_pptx_to_pdf
 
     # Simulate Ollama & QuestionGenerator completely OFF (must NEVER be called in Mode B!)
     def _fail_if_called(*args, **kwargs):
         raise AssertionError("Mode B must NOT invoke question_generator_service / Ollama!")
 
     question_generator_service.generate_questions_for_project = _fail_if_called
+    if not has_libreoffice:
+        slide_render_service._convert_pptx_to_pdf = _write_matching_5_page_pdf_from_pptx
 
     try:
         with tempfile.TemporaryDirectory(prefix="thesisai_12_1_test_") as tmp_storage:
@@ -293,9 +289,32 @@ def test_mode_b_5_slide_pptx_with_image_only_slide3():
         storage_provider.base_dir = orig_base_dir
         storage_provider.documents_dir = orig_docs_dir
         question_generator_service.generate_questions_for_project = orig_gen
+        slide_render_service._convert_pptx_to_pdf = orig_convert
         db.close()
 
 
+@pytest.mark.skipif(
+    slide_render_service.find_libreoffice_binary() is None,
+    reason="LibreOffice (soffice) is not installed on this host (see D1/Dockerfile for container support).",
+)
+def test_mode_b_real_libreoffice_pptx_to_pdf_conversion():
+    """Verify real LibreOffice headless PPTX -> PDF conversion produces all 5 pages."""
+    pptx_bytes = _create_5_slide_pptx_with_image_only_slide3()
+    with tempfile.TemporaryDirectory(prefix="thesisai_12_1_lo_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        pptx_path = tmp_path / "demo_5slides.pptx"
+        pptx_path.write_bytes(pptx_bytes)
+        pdf_path = slide_render_service._convert_pptx_to_pdf(pptx_path, tmp_path)
+        assert pdf_path.is_file()
+        rendered = slide_render_service._render_pdf_pages_to_png(pdf_path, tmp_path)
+        assert len(rendered) == 5
+
+
 if __name__ == "__main__":
-    test_mode_b_5_slide_pptx_with_image_only_slide3()
+    from tests.conftest import run_standalone_tests
+
+    tests_to_run = [test_mode_b_5_slide_pptx_with_image_only_slide3]
+    if slide_render_service.find_libreoffice_binary() is not None:
+        tests_to_run.append(test_mode_b_real_libreoffice_pptx_to_pdf_conversion)
+    run_standalone_tests(sys.modules[__name__], tests_to_run)
     print("\nALL PHASE 12.1 ACCEPTANCE TESTS PASSED!")

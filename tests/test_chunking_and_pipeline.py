@@ -6,17 +6,13 @@ and end-to-end background pipeline with anti-stale data protection.
 import sys
 import os
 import io
+import shutil
+import tempfile
+from pathlib import Path
 
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi.testclient import TestClient
-
-from app.main import app
-from app.db.session import get_db
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -27,44 +23,13 @@ from app.services.chunking_service import chunking_service, ChunkItem
 from app.services.document_extractor import ExtractedPage
 from app.repositories.chunk_repo import chunk_repo
 from app.services.document_service import document_service
+from app.services.knowledge_profile_service import knowledge_profile_service
 from app.storage import storage_provider
 
-# Setup SQLite in-memory test DB with StaticPool
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-# Create tables
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
-ProjectKnowledgeProfile.__table__.create(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-
-# Override SessionLocal so background tasks also use the test SQLite DB
-from app.db import session as db_session_module
-db_session_module.SessionLocal = TestingSessionLocal
-
-# Fast mock for LLM call during pipeline tests
-from app.services.knowledge_profile_service import knowledge_profile_service
-knowledge_profile_service._call_ollama_llm = lambda *args, **kwargs: None
-
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def create_sample_docx() -> bytes:
@@ -126,10 +91,29 @@ def seed_data():
 
 
 def run_tests():
+    orig_llm = knowledge_profile_service._call_ollama_llm
+    orig_base_dir = storage_provider.base_dir
+    orig_docs_dir = storage_provider.documents_dir
+    tmp_storage = tempfile.mkdtemp(prefix="thesisai_chunking_test_")
+    knowledge_profile_service._call_ollama_llm = lambda *args, **kwargs: None
+    storage_provider.base_dir = Path(tmp_storage).resolve()
+    storage_provider.documents_dir = (storage_provider.base_dir / "uploads" / "documents").resolve()
+    storage_provider.documents_dir.mkdir(parents=True, exist_ok=True)
+    db = TestingSessionLocal()
+    try:
+        _run_chunking_pipeline_assertions(db)
+    finally:
+        knowledge_profile_service._call_ollama_llm = orig_llm
+        storage_provider.base_dir = orig_base_dir
+        storage_provider.documents_dir = orig_docs_dir
+        db.close()
+        shutil.rmtree(tmp_storage, ignore_errors=True)
+
+
+def _run_chunking_pipeline_assertions(db):
     data = seed_data()
     project_id = data["project"].id
     student_headers = {"Authorization": f"Bearer {data['token']}"}
-    db = TestingSessionLocal()
 
     print("--- 1. Unit Test: Chunking Service on Extracted Pages ---")
     mock_pages = [
@@ -216,4 +200,6 @@ def run_tests():
 
 
 if __name__ == "__main__":
-    run_tests()
+    from tests.conftest import run_standalone_tests
+
+    run_standalone_tests(sys.modules[__name__], [run_tests])

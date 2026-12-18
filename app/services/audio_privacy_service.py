@@ -7,8 +7,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.answer import Answer
+from app.models.presentation_run import PresentationRun
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_PROCESSING_STATUSES = ("queued", "transcribing", "evaluating")
 
 
 class AudioPrivacyService:
@@ -36,11 +39,12 @@ class AudioPrivacyService:
                 Answer.audio_status == "active",
                 Answer.audio_path.isnot(None),
                 Answer.created_at <= cutoff_time,
+                Answer.processing_status.notin_(_ACTIVE_PROCESSING_STATUSES),
             )
             .all()
         )
 
-        purged_count = 0
+        purged_answers = 0
         for ans in expired_answers:
             try:
                 if ans.audio_path and os.path.exists(ans.audio_path):
@@ -54,13 +58,37 @@ class AudioPrivacyService:
                 ans.audio_path = None
                 ans.audio_status = "purged"
                 ans.audio_purged_at = datetime.utcnow()
-                purged_count += 1
+                purged_answers += 1
             except Exception as e:
                 logger.error(f"Lỗi khi tiêu hủy file âm thanh của Answer #{ans.id}: {e}")
 
-        if purged_count > 0:
+        if purged_answers > 0:
             db.commit()
-            logger.info(f"Chính sách Privacy-by-Design: Đã tiêu hủy thành công {purged_count} tệp ghi âm hết hạn (> {hours}h).")
+
+        # Mode B (PresentationRun): check updated_at so re-recordings in older sessions
+        # keep their full retention window, and never purge runs actively being processed.
+        expired_runs = (
+            db.query(PresentationRun)
+            .filter(
+                PresentationRun.audio_status == "active",
+                PresentationRun.audio_path.isnot(None),
+                PresentationRun.updated_at <= cutoff_time,
+                PresentationRun.processing_status.notin_(_ACTIVE_PROCESSING_STATUSES),
+            )
+            .all()
+        )
+
+        purged_runs = 0
+        for run in expired_runs:
+            did_purge, _ = self.purge_presentation_run_audio(db, run)
+            purged_runs += did_purge
+
+        purged_count = purged_answers + purged_runs
+        if purged_count > 0:
+            logger.info(
+                f"Chính sách Privacy-by-Design: Đã tiêu hủy thành công {purged_count} tệp ghi âm hết hạn "
+                f"(Mode A: {purged_answers}, Mode B: {purged_runs}, > {hours}h)."
+            )
 
         return purged_count
 

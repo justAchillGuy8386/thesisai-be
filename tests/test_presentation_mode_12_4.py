@@ -12,13 +12,9 @@ import tempfile
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
-from app.db.session import Base, get_db
 from app.main import app
 from app.models.document import Document
 from app.models.presentation_run import PresentationRun
@@ -37,26 +33,10 @@ from app.services.presentation_evaluation_service import (
 from app.services.presentation_processing_pipeline import presentation_processing_pipeline
 from app.services.stt_service import stt_service
 
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-Base.metadata.create_all(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_mode_b_evidence_based_report_end_to_end():
@@ -840,20 +820,22 @@ def test_mode_b_b2_blocks_concurrent_submit_and_retry():
     two simultaneous submits on an idle session result in exactly one 200 and one 409;
     and normal re-submit / retry still succeed once completed or failed.
     """
+    import contextlib
     import threading
     from pathlib import Path
-    import app.services.presentation_processing_pipeline as ppp_mod
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import NullPool
+    from app.db.session import Base
+    from tests.conftest import bind_test_database
 
-    db = TestingSessionLocal()
     orig_storage = settings.STORAGE_DIR
     orig_transcribe = stt_service.transcribe_audio
     orig_analyze = audio_analysis_service.analyze_speech
     orig_embed = embedding_service.embed_batch
     orig_ollama = presentation_evaluation_service._post_ollama_chat
-    orig_session_local = ppp_mod.SessionLocal
     orig_process = presentation_processing_pipeline.process_presentation
 
-    ppp_mod.SessionLocal = TestingSessionLocal
     embedding_service.embed_batch = lambda texts, batch_size=16: [
         embedding_service._fallback_embedding(t) for t in texts
     ]
@@ -871,7 +853,22 @@ def test_mode_b_b2_blocks_concurrent_submit_and_retry():
     presentation_evaluation_service._post_ollama_chat = _mock_ollama_ok
 
     try:
-        with tempfile.TemporaryDirectory(prefix="thesisai_b2_test_") as tmp_dir:
+        with contextlib.ExitStack() as stack:
+            tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="thesisai_b2_test_"))
+            # Use a file-backed SQLite DB with NullPool so concurrent racing threads each get
+            # their own real DB connection (unlike StaticPool's single shared in-memory handle).
+            b2_db_path = Path(tmp_dir) / "b2_concurrency.db"
+            b2_engine = create_engine(
+                f"sqlite:///{b2_db_path.as_posix()}",
+                connect_args={"check_same_thread": False, "timeout": 30},
+                poolclass=NullPool,
+            )
+            stack.callback(b2_engine.dispose)
+            Base.metadata.create_all(bind=b2_engine)
+            B2SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=b2_engine)
+            stack.enter_context(bind_test_database(B2SessionLocal))
+            db = B2SessionLocal()
+            stack.callback(db.close)
             settings.STORAGE_DIR = tmp_dir
 
             student = User(
@@ -1030,14 +1027,15 @@ def test_mode_b_b2_blocks_concurrent_submit_and_retry():
 
             def _send_submit(tag_byte: bytes):
                 payload = b"\x1a\x45\xdf\xa3" + tag_byte * 2048
-                barrier.wait(timeout=5.0)
-                resp = client.post(
-                    f"/api/practice/sessions/{session_obj.id}/presentation/submit",
-                    headers=headers,
-                    files={"file": ("race.webm", io.BytesIO(payload), "audio/webm")},
-                    data={"events_json": events_payload, "duration_seconds": "40"},
-                )
-                race_statuses.append(resp.status_code)
+                with TestClient(app) as thread_client:
+                    barrier.wait(timeout=5.0)
+                    resp = thread_client.post(
+                        f"/api/practice/sessions/{session_obj.id}/presentation/submit",
+                        headers=headers,
+                        files={"file": ("race.webm", io.BytesIO(payload), "audio/webm")},
+                        data={"events_json": events_payload, "duration_seconds": "40"},
+                    )
+                    race_statuses.append(resp.status_code)
 
             t1 = threading.Thread(target=_send_submit, args=(b"X",))
             t2 = threading.Thread(target=_send_submit, args=(b"Y",))
@@ -1097,8 +1095,6 @@ def test_mode_b_b2_blocks_concurrent_submit_and_retry():
         embedding_service.embed_batch = orig_embed
         presentation_evaluation_service._post_ollama_chat = orig_ollama
         presentation_processing_pipeline.process_presentation = orig_process
-        ppp_mod.SessionLocal = orig_session_local
-        db.close()
 
 
 def test_mode_b_b3_holistic_prompt_samples_long_decks_including_end_slides():
@@ -1169,10 +1165,17 @@ def test_mode_b_b3_holistic_prompt_samples_long_decks_including_end_slides():
 
 
 if __name__ == "__main__":
-    test_mode_b_evidence_based_report_end_to_end()
-    test_mode_b_b1_rejects_malformed_llm_outputs_without_fake_scores()
-    test_mode_b_b1_pipeline_marks_failed_preserves_transcript_and_retries_without_whisper()
-    test_mode_b_b2_blocks_concurrent_submit_and_retry()
-    test_mode_b_b3_holistic_prompt_samples_long_decks_including_end_slides()
+    from tests.conftest import run_standalone_tests
+
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_mode_b_evidence_based_report_end_to_end,
+            test_mode_b_b1_rejects_malformed_llm_outputs_without_fake_scores,
+            test_mode_b_b1_pipeline_marks_failed_preserves_transcript_and_retries_without_whisper,
+            test_mode_b_b2_blocks_concurrent_submit_and_retry,
+            test_mode_b_b3_holistic_prompt_samples_long_decks_including_end_slides,
+        ],
+    )
     print("\nALL PHASE 12.4 + B1 + B2 + B3 ACCEPTANCE TESTS PASSED!")
 

@@ -12,15 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
-from app.db.session import Base, get_db
-from app.main import app
 from app.models.job import ProcessingJob
 from app.models.presentation_run import PresentationRun
 from app.models.project import ThesisProject
@@ -33,26 +26,10 @@ from app.services.presentation_processing_pipeline import presentation_processin
 from app.services.presentation_timing_service import align_transcript_to_slides
 from app.services.stt_service import stt_service
 
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-Base.metadata.create_all(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_align_transcript_to_slides_max_overlap_and_revisit():
@@ -289,8 +266,15 @@ def test_stt_failure_and_eval_failure_recovery_pipeline():
 
 
 if __name__ == "__main__":
-    test_align_transcript_to_slides_max_overlap_and_revisit()
-    test_shared_ai_worker_lock_between_mode_a_and_mode_b()
-    test_stt_failure_and_eval_failure_recovery_pipeline()
+    from tests.conftest import run_standalone_tests
+
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_align_transcript_to_slides_max_overlap_and_revisit,
+            test_shared_ai_worker_lock_between_mode_a_and_mode_b,
+            test_stt_failure_and_eval_failure_recovery_pipeline,
+        ],
+    )
     print("\nALL PHASE 12.3 ACCEPTANCE TESTS PASSED!")
 

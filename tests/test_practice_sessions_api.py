@@ -14,14 +14,8 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import httpx
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from app.core.security import create_access_token, hash_password
-from app.db.session import Base, get_db
-from app.main import app
 from app.models.document import Document
 from app.models.knowledge_profile import ProjectKnowledgeProfile
 from app.models.project import ThesisProject
@@ -34,26 +28,10 @@ from app.schemas.question import GeneratedQuestionItem, QuestionDifficulty
 from app.services.embedding_service import embedding_service
 from app.services.question_generator import question_generator_service
 
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-Base.metadata.create_all(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_practice_session_lifecycle():
@@ -365,5 +343,7 @@ def test_practice_session_lifecycle():
 
 
 if __name__ == "__main__":
-    test_practice_session_lifecycle()
+    from tests.conftest import run_standalone_tests
+
+    run_standalone_tests(sys.modules[__name__], [test_practice_session_lifecycle])
     print("ALL PRACTICE SESSION API TESTS PASSED!")

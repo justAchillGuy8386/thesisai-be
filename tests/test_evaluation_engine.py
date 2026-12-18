@@ -18,11 +18,6 @@ from unittest.mock import patch, MagicMock
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi.testclient import TestClient
-
 from app.models.user import User
 from app.models.project import ThesisProject
 from app.models.document import Document
@@ -39,40 +34,11 @@ from app.repositories.answer_repo import answer_repo
 from app.services.evaluation_service import evaluation_service
 from app.services.audio_privacy_service import audio_privacy_service
 from app.services.answer_processing_pipeline import answer_processing_pipeline
-from app.api.deps import get_db
-from app.main import app
 
-# Setup in-memory SQLite DB
-TEST_DATABASE_URL = "sqlite:///:memory:"
-test_engine = create_engine(
-    TEST_DATABASE_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
-TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
-
-# Create all relevant tables
-User.__table__.create(bind=test_engine)
-ThesisProject.__table__.create(bind=test_engine)
-Document.__table__.create(bind=test_engine)
-DocumentChunk.__table__.create(bind=test_engine)
-ProjectKnowledgeProfile.__table__.create(bind=test_engine)
-PracticeSession.__table__.create(bind=test_engine)
-Question.__table__.create(bind=test_engine)
-Answer.__table__.create(bind=test_engine)
-AnswerEvaluation.__table__.create(bind=test_engine)
-
-
-def override_get_db():
-    db = TestingSessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+# Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
+test_engine = None
+TestingSessionLocal = None
+client = None
 
 
 def test_1_evaluation_repo_and_schemas():
@@ -510,14 +476,21 @@ def test_5_api_endpoints():
 
 
 if __name__ == "__main__":
+    from tests.conftest import run_standalone_tests
+
     print("=" * 60)
     print("RUNNING STEP 8.3 TESTS: LLM EVALUATION ENGINE & PRIVACY")
     print("=" * 60)
-    test_1_evaluation_repo_and_schemas()
-    test_2_speech_delivery_and_heuristic_fallback()
-    test_3_privacy_lifecycle_audio_purge()
-    test_4_full_pipeline_end_to_end()
-    test_5_api_endpoints()
+    run_standalone_tests(
+        sys.modules[__name__],
+        [
+            test_1_evaluation_repo_and_schemas,
+            test_2_speech_delivery_and_heuristic_fallback,
+            test_3_privacy_lifecycle_audio_purge,
+            test_4_full_pipeline_end_to_end,
+            test_5_api_endpoints,
+        ],
+    )
     print("\n" + "=" * 60)
     print(" ALL STEP 8.3 EVALUATION & PRIVACY TESTS PASSED! ")
     print("=" * 60)
