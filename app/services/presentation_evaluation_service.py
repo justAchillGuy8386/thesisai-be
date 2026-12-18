@@ -391,7 +391,8 @@ class PresentationEvaluationService:
         pauses = speech_metrics.get("hesitation_pauses_count")
 
         digest_lines: List[str] = []
-        for sf in slide_feedback[:25]:
+        selected_feedback = self._select_holistic_slides(slide_feedback, max_items=25)
+        for sf in selected_feedback:
             idx = sf["slide_index"]
             ts = self._fmt_ms(sf.get("audio_start_ms"))
             st_flag = sf["alignment_status"]
@@ -656,6 +657,23 @@ class PresentationEvaluationService:
             },
             "slide_feedback": slide_feedback,
         }
+
+    @staticmethod
+    def _select_holistic_slides(
+        slide_feedback: Sequence[Dict[str, Any]],
+        max_items: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """
+        Keep all slides when <= max_items; otherwise sample max_items evenly spaced
+        slides including both the first and last slide so experiments & conclusions
+        at the end of long decks are represented in holistic evaluation.
+        """
+        total = len(slide_feedback)
+        if total <= max_items or max_items <= 1:
+            return list(slide_feedback[:max_items])
+        last = total - 1
+        step_count = max_items - 1
+        return [slide_feedback[round(i * last / step_count)] for i in range(max_items)]
 
     @staticmethod
     def _parse_json_dict(raw: str) -> Dict[str, Any]:

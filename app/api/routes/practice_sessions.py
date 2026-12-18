@@ -1,4 +1,5 @@
 from collections import Counter
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -65,6 +66,8 @@ _ALLOWED_PRESENTATION_AUDIO_MIMES = {
     "audio/mp4",
     "audio/mpeg",
 }
+
+_PRESENTATION_ACTIVE_PROCESSING_STATUSES = ("queued", "transcribing", "evaluating")
 
 
 def _build_question_responses(questions) -> List[QuestionResponse]:
@@ -617,6 +620,12 @@ def submit_presentation_recording(
             detail="Phiên luyện tập này không phải chế độ Thuyết trình Slide (Mode B).",
         )
 
+    if run.processing_status in _PRESENTATION_ACTIVE_PROCESSING_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bản thu trước đó đang được xử lý (gỡ băng/đánh giá). Vui lòng đợi hoàn tất trước khi nộp bản thu mới.",
+        )
+
     # 1. Validate slide transition events JSON
     try:
         raw_events = json.loads(events_json)
@@ -739,9 +748,42 @@ def submit_presentation_recording(
         total_duration_ms=total_duration_ms,
     )
 
-    # 4. Persist events & presentation run atomically
+    # 4. Claim processing slot conditionally & persist events atomically (prevents concurrent overwrite)
     old_audio_path = run.audio_path
     try:
+        claimed_rows = (
+            db.query(PresentationRun)
+            .filter(
+                PresentationRun.id == run.id,
+                PresentationRun.processing_status.notin_(_PRESENTATION_ACTIVE_PROCESSING_STATUSES),
+            )
+            .update(
+                {
+                    PresentationRun.audio_path: str(filepath),
+                    PresentationRun.audio_mime_type: raw_mime,
+                    PresentationRun.audio_status: "active",
+                    PresentationRun.duration_seconds: effective_duration_sec,
+                    PresentationRun.timing_metrics: timing_metrics,
+                    PresentationRun.transcript: None,
+                    PresentationRun.transcript_segments: None,
+                    PresentationRun.slide_transcripts: None,
+                    PresentationRun.speech_metrics: None,
+                    PresentationRun.evaluation_json: None,
+                    PresentationRun.processing_status: "queued",
+                    PresentationRun.error_message: None,
+                    PresentationRun.updated_at: datetime.utcnow(),
+                },
+                synchronize_session=False,
+            )
+        )
+        if claimed_rows != 1:
+            db.rollback()
+            filepath.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Bản thu trước đó đang được xử lý (gỡ băng/đánh giá). Vui lòng đợi hoàn tất trước khi nộp bản thu mới.",
+            )
+
         db.query(PresentationSlideEvent).filter(
             PresentationSlideEvent.session_id == session_id
         ).delete(synchronize_session=False)
@@ -756,20 +798,10 @@ def submit_presentation_recording(
                 )
             )
 
-        run.audio_path = str(filepath)
-        run.audio_mime_type = raw_mime
-        run.audio_status = "active"
-        run.duration_seconds = effective_duration_sec
-        run.timing_metrics = timing_metrics
-        run.transcript = None
-        run.transcript_segments = None
-        run.slide_transcripts = None
-        run.speech_metrics = None
-        run.evaluation_json = None
-        run.processing_status = "queued"
-        run.error_message = None
         db.commit()
         db.refresh(run)
+    except HTTPException:
+        raise
     except Exception:
         db.rollback()
         filepath.unlink(missing_ok=True)
@@ -846,6 +878,12 @@ def retry_presentation_processing(
             detail="Phiên luyện tập này không phải chế độ Thuyết trình Slide (Mode B).",
         )
 
+    if run.processing_status in _PRESENTATION_ACTIVE_PROCESSING_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Phiên thuyết trình này đang trong quá trình xử lý nền. Vui lòng đợi hoàn tất trước khi chạy lại.",
+        )
+
     has_saved_transcript = (
         run.transcript is not None
         and run.transcript_segments is not None
@@ -863,8 +901,27 @@ def retry_presentation_processing(
             detail="Không còn tệp âm thanh hoặc bản gỡ băng để chạy lại. Vui lòng thu âm lại.",
         )
 
-    run.processing_status = "queued"
-    run.error_message = None
+    claimed_rows = (
+        db.query(PresentationRun)
+        .filter(
+            PresentationRun.id == run.id,
+            PresentationRun.processing_status.notin_(_PRESENTATION_ACTIVE_PROCESSING_STATUSES),
+        )
+        .update(
+            {
+                PresentationRun.processing_status: "queued",
+                PresentationRun.error_message: None,
+                PresentationRun.updated_at: datetime.utcnow(),
+            },
+            synchronize_session=False,
+        )
+    )
+    if claimed_rows != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Phiên thuyết trình này đang trong quá trình xử lý nền. Vui lòng đợi hoàn tất trước khi chạy lại.",
+        )
     db.commit()
 
     background_tasks.add_task(

@@ -24,6 +24,7 @@ from app.models.document import Document
 from app.models.presentation_run import PresentationRun
 from app.models.project import ThesisProject
 from app.models.session import PracticeSession
+from app.models.slide_event import PresentationSlideEvent
 from app.models.user import User
 from app.repositories.chunk_repo import chunk_repo
 from app.schemas.document import ChunkItem
@@ -228,6 +229,10 @@ def test_mode_b_evidence_based_report_end_to_end():
             assert early_data["presentation"]["timing_metrics"]["total_duration_seconds"] == 60.0
             assert early_data["presentation"]["evaluation"] is None
             print("PASS: Timing section is available immediately while AI is still processing.")
+
+            # Reset to ready_to_record before testing fresh submit (B2 blocks submitting while transcribing)
+            run.processing_status = "ready_to_record"
+            db.commit()
 
             # 2. Mock Whisper + speech metrics + Ollama Structured Outputs and submit full recording
             stt_service.transcribe_audio = lambda audio_path, language="vi", initial_prompt=None: {
@@ -828,9 +833,346 @@ def test_mode_b_b1_pipeline_marks_failed_preserves_transcript_and_retries_withou
         db.close()
 
 
+def test_mode_b_b2_blocks_concurrent_submit_and_retry():
+    """
+    B2 (P1): Verify overlapping submit/retry while a run is queued/transcribing/evaluating
+    returns HTTP 409 without deleting active audio A or spawning duplicate workers;
+    two simultaneous submits on an idle session result in exactly one 200 and one 409;
+    and normal re-submit / retry still succeed once completed or failed.
+    """
+    import threading
+    from pathlib import Path
+    import app.services.presentation_processing_pipeline as ppp_mod
+
+    db = TestingSessionLocal()
+    orig_storage = settings.STORAGE_DIR
+    orig_transcribe = stt_service.transcribe_audio
+    orig_analyze = audio_analysis_service.analyze_speech
+    orig_embed = embedding_service.embed_batch
+    orig_ollama = presentation_evaluation_service._post_ollama_chat
+    orig_session_local = ppp_mod.SessionLocal
+    orig_process = presentation_processing_pipeline.process_presentation
+
+    ppp_mod.SessionLocal = TestingSessionLocal
+    embedding_service.embed_batch = lambda texts, batch_size=16: [
+        embedding_service._fallback_embedding(t) for t in texts
+    ]
+    audio_analysis_service.analyze_speech = lambda audio_path, transcript: {
+        "speaking_rate_wpm": 128.0,
+        "hesitation_pauses_count": 1,
+        "fluency_score": 8.0,
+    }
+
+    def _mock_ollama_ok(system_prompt, user_prompt, schema, num_predict):
+        if "slides" in (schema.get("properties") or {}):
+            return _make_valid_slide_batch_json()
+        return _make_valid_holistic_json(score=7.5)
+
+    presentation_evaluation_service._post_ollama_chat = _mock_ollama_ok
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="thesisai_b2_test_") as tmp_dir:
+            settings.STORAGE_DIR = tmp_dir
+
+            student = User(
+                email="b2_student@student.edu.vn",
+                name="B2 Concurrency Student",
+                role="student",
+                password_hash=hash_password("password123"),
+                is_active=True,
+            )
+            db.add(student)
+            db.commit()
+            db.refresh(student)
+
+            project = ThesisProject(
+                student_id=student.id,
+                title="Đồ án Kiểm chứng B2 Mode B",
+                topic="Kỹ thuật phần mềm",
+                status="IN_PROGRESS",
+            )
+            db.add(project)
+            db.commit()
+            db.refresh(project)
+
+            session_obj = PracticeSession(
+                project_id=project.id,
+                mode="full_presentation",
+                status="in_progress",
+                knowledge_profile_version=1,
+            )
+            db.add(session_obj)
+            db.commit()
+            db.refresh(session_obj)
+
+            session_dir = Path(tmp_dir) / "audio_recordings" / f"session_{session_obj.id}"
+            session_dir.mkdir(parents=True, exist_ok=True)
+            audio_a_path = session_dir / "presentation_initial_a.webm"
+            audio_a_bytes = b"\x1a\x45\xdf\xa3" + b"A" * 2048
+            audio_a_path.write_bytes(audio_a_bytes)
+
+            run = PresentationRun(
+                session_id=session_obj.id,
+                document_filename="B2_Deck.pptx",
+                document_version=1,
+                total_slides=2,
+                slides_manifest=[
+                    {"slide_index": 1, "title": "Mở đầu", "has_text": True, "text_preview": "Giới thiệu.", "image_rel_path": "s1.png"},
+                    {"slide_index": 2, "title": "Kiến trúc", "has_text": True, "text_preview": "Kiến trúc.", "image_rel_path": "s2.png"},
+                ],
+                audio_path=str(audio_a_path),
+                audio_mime_type="audio/webm",
+                audio_status="active",
+                duration_seconds=35.0,
+                processing_status="queued",
+            )
+            db.add(run)
+            db.add_all(
+                [
+                    PresentationSlideEvent(
+                        session_id=session_obj.id,
+                        slide_index=1,
+                        event_type="slide_change",
+                        elapsed_ms=0,
+                    ),
+                    PresentationSlideEvent(
+                        session_id=session_obj.id,
+                        slide_index=2,
+                        event_type="slide_change",
+                        elapsed_ms=18000,
+                    ),
+                ]
+            )
+            db.commit()
+
+            headers = {
+                "Authorization": f"Bearer {create_access_token({'sub': str(student.id), 'role': 'student'})}"
+            }
+            events_payload = json.dumps(
+                [
+                    {"slide_index": 1, "elapsed_ms": 0},
+                    {"slide_index": 2, "elapsed_ms": 18000},
+                ]
+            )
+            fake_b = b"\x1a\x45\xdf\xa3" + b"B" * 2048
+
+            # Part 1: Hold worker A mid-STT -> submit B and retry MUST get 409, audio A stays intact
+            stt_entered = threading.Event()
+            release_stt = threading.Event()
+            stt_calls = {"count": 0}
+
+            def _gated_stt(audio_path, language="vi", initial_prompt=None):
+                stt_calls["count"] += 1
+                stt_entered.set()
+                release_stt.wait(timeout=5.0)
+                return {
+                    "full_text": (
+                        "Em xin trình bày mục tiêu xây dựng hệ thống kiểm thử đồng thời. "
+                        "Slide hai mô tả kiến trúc xử lý tuần tự cho thuyết trình."
+                    ),
+                    "duration": 36.0,
+                    "segments": [
+                        {"start": 1.0, "end": 16.0, "text": "Em xin trình bày mục tiêu xây dựng hệ thống kiểm thử đồng thời."},
+                        {"start": 19.0, "end": 34.0, "text": "Slide hai mô tả kiến trúc xử lý tuần tự cho thuyết trình."},
+                    ],
+                }
+
+            stt_service.transcribe_audio = _gated_stt
+
+            worker_thread = threading.Thread(
+                target=presentation_processing_pipeline.process_presentation,
+                args=(session_obj.id,),
+                daemon=True,
+            )
+            worker_thread.start()
+            assert stt_entered.wait(timeout=5.0), "Worker A did not enter STT stage"
+
+            # Verify submit B is rejected with 409 while worker A is transcribing
+            res_sub_b = client.post(
+                f"/api/practice/sessions/{session_obj.id}/presentation/submit",
+                headers=headers,
+                files={"file": ("b.webm", io.BytesIO(fake_b), "audio/webm")},
+                data={"events_json": events_payload, "duration_seconds": "35"},
+            )
+            assert res_sub_b.status_code == 409, f"Expected 409, got {res_sub_b.status_code}: {res_sub_b.text}"
+
+            # Verify retry is also rejected with 409 while worker A is running
+            res_retry_busy = client.post(
+                f"/api/practice/sessions/{session_obj.id}/presentation/retry",
+                headers=headers,
+            )
+            assert res_retry_busy.status_code == 409
+
+            # Verify audio A is untouched and no orphan temp file B remains
+            assert audio_a_path.exists() and audio_a_path.read_bytes() == audio_a_bytes
+            assert [p.name for p in session_dir.iterdir()] == [audio_a_path.name]
+
+            release_stt.set()
+            worker_thread.join(timeout=5.0)
+            assert not worker_thread.is_alive()
+            assert stt_calls["count"] == 1
+
+            db.expire_all()
+            run_done = db.query(PresentationRun).filter(PresentationRun.session_id == session_obj.id).first()
+            assert run_done.processing_status == "completed"
+            assert run_done.audio_path == str(audio_a_path)
+
+            # Part 2: Two simultaneous submits on an idle session -> exactly one 200 and one 409
+            enqueued = {"count": 0}
+
+            def _noop_worker(sid, db_session=None, force_retranscribe=False):
+                enqueued["count"] += 1
+
+            presentation_processing_pipeline.process_presentation = _noop_worker
+
+            barrier = threading.Barrier(2)
+            race_statuses = []
+
+            def _send_submit(tag_byte: bytes):
+                payload = b"\x1a\x45\xdf\xa3" + tag_byte * 2048
+                barrier.wait(timeout=5.0)
+                resp = client.post(
+                    f"/api/practice/sessions/{session_obj.id}/presentation/submit",
+                    headers=headers,
+                    files={"file": ("race.webm", io.BytesIO(payload), "audio/webm")},
+                    data={"events_json": events_payload, "duration_seconds": "40"},
+                )
+                race_statuses.append(resp.status_code)
+
+            t1 = threading.Thread(target=_send_submit, args=(b"X",))
+            t2 = threading.Thread(target=_send_submit, args=(b"Y",))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            assert sorted(race_statuses) == [200, 409], f"Expected [200, 409], got {race_statuses}"
+            assert enqueued["count"] == 1
+            # Rejected upload's temp file must be cleaned up (only the winning file remains)
+            remaining_files = list(session_dir.iterdir())
+            assert len(remaining_files) == 1
+
+            # Part 3: After failed or completed, retry and re-submit STILL work normally
+            presentation_processing_pipeline.process_presentation = orig_process
+            stt_service.transcribe_audio = lambda audio_path, language="vi", initial_prompt=None: {
+                "full_text": (
+                    "Em trình bày lại mục tiêu và kiến trúc hệ thống sau khi hoàn tất. "
+                    "Kết quả thử nghiệm đạt độ tin cậy cao trên tập dữ liệu thật."
+                ),
+                "duration": 38.0,
+                "segments": [
+                    {"start": 1.0, "end": 17.0, "text": "Em trình bày lại mục tiêu và kiến trúc hệ thống sau khi hoàn tất."},
+                    {"start": 19.0, "end": 36.0, "text": "Kết quả thử nghiệm đạt độ tin cậy cao trên tập dữ liệu thật."},
+                ],
+            }
+
+            db.expire_all()
+            run_failed = db.query(PresentationRun).filter(PresentationRun.session_id == session_obj.id).first()
+            run_failed.processing_status = "failed"
+            db.commit()
+
+            res_retry_ok = client.post(
+                f"/api/practice/sessions/{session_obj.id}/presentation/retry",
+                headers=headers,
+            )
+            assert res_retry_ok.status_code == 200
+
+            db.expire_all()
+            run_after_retry = db.query(PresentationRun).filter(PresentationRun.session_id == session_obj.id).first()
+            assert run_after_retry.processing_status == "completed"
+
+            # Re-submit after completed MUST also succeed
+            res_resubmit_ok = client.post(
+                f"/api/practice/sessions/{session_obj.id}/presentation/submit",
+                headers=headers,
+                files={"file": ("resubmit.webm", io.BytesIO(fake_b), "audio/webm")},
+                data={"events_json": events_payload, "duration_seconds": "40"},
+            )
+            assert res_resubmit_ok.status_code == 200
+            print("PASS: B2 blocked concurrent submit/retry with 409, protected active audio, and allowed actions after completion/failure.")
+    finally:
+        settings.STORAGE_DIR = orig_storage
+        stt_service.transcribe_audio = orig_transcribe
+        audio_analysis_service.analyze_speech = orig_analyze
+        embedding_service.embed_batch = orig_embed
+        presentation_evaluation_service._post_ollama_chat = orig_ollama
+        presentation_processing_pipeline.process_presentation = orig_process
+        ppp_mod.SessionLocal = orig_session_local
+        db.close()
+
+
+def test_mode_b_b3_holistic_prompt_samples_long_decks_including_end_slides():
+    """
+    B3 (P1): Verify actual holistic user_prompt keeps 1 and 25 slides unchanged,
+    and for 26 and 35 slides selects exactly 25 distinct ordered slides including
+    both Slide 1 and the final slide (experiments/conclusions).
+    """
+    import re
+
+    orig_ollama = presentation_evaluation_service._post_ollama_chat
+    captured = {}
+
+    def _capture_holistic(system_prompt, user_prompt, schema, num_predict):
+        captured["user_prompt"] = user_prompt
+        return _make_valid_holistic_json(score=7.8)
+
+    presentation_evaluation_service._post_ollama_chat = _capture_holistic
+    try:
+        for total_slides in (1, 25, 26, 35):
+            slide_feedback = [
+                {
+                    "slide_index": idx,
+                    "duration_seconds": 15.0,
+                    "audio_start_ms": (idx - 1) * 15000,
+                    "alignment_status": "aligned",
+                    "comment": f"Nhận xét nội dung của Slide {idx}.",
+                }
+                for idx in range(1, total_slides + 1)
+            ]
+            timing = {
+                "total_duration_seconds": total_slides * 15.0,
+                "total_slides": total_slides,
+                "visited_slides_count": total_slides,
+                "skipped_slides": [],
+                "revisited_slides": [],
+            }
+            captured.clear()
+            result = presentation_evaluation_service._call_ollama_holistic(
+                project_title="Đồ án Kiểm thử B3",
+                timing=timing,
+                speech_metrics={"speaking_rate_wpm": 130.0, "hesitation_pauses_count": 2},
+                slide_feedback=slide_feedback,
+                slide_transcripts=[],
+            )
+            assert result["overall_score"] == 7.8
+
+            prompt_text = captured["user_prompt"]
+            found_indices = [int(m) for m in re.findall(r"^- Slide (\d+)\b", prompt_text, flags=re.MULTILINE)]
+
+            if total_slides <= 25:
+                assert found_indices == list(range(1, total_slides + 1)), (
+                    f"Expected all {total_slides} slides, got {found_indices}"
+                )
+            else:
+                assert len(found_indices) == 25, f"Expected 25 sampled slides, got {len(found_indices)}"
+                assert len(set(found_indices)) == 25, f"Duplicate slide indices in sample: {found_indices}"
+                assert found_indices == sorted(found_indices), f"Unsorted slide indices: {found_indices}"
+                assert found_indices[0] == 1, f"Missing first slide: {found_indices}"
+                assert found_indices[-1] == total_slides, f"Missing last slide {total_slides}: {found_indices}"
+                if total_slides == 35:
+                    assert any(26 <= i <= 30 for i in found_indices), "Missing experiment slides (26-30)"
+                    assert any(31 <= i <= 35 for i in found_indices), "Missing conclusion slides (31-35)"
+
+        print("PASS: B3 holistic prompt accurately sampled 1, 25, 26, and 35 slide decks including start & end slides.")
+    finally:
+        presentation_evaluation_service._post_ollama_chat = orig_ollama
+
+
 if __name__ == "__main__":
     test_mode_b_evidence_based_report_end_to_end()
     test_mode_b_b1_rejects_malformed_llm_outputs_without_fake_scores()
     test_mode_b_b1_pipeline_marks_failed_preserves_transcript_and_retries_without_whisper()
-    print("\nALL PHASE 12.4 + B1 ACCEPTANCE TESTS PASSED!")
+    test_mode_b_b2_blocks_concurrent_submit_and_retry()
+    test_mode_b_b3_holistic_prompt_samples_long_decks_including_end_slides()
+    print("\nALL PHASE 12.4 + B1 + B2 + B3 ACCEPTANCE TESTS PASSED!")
 
