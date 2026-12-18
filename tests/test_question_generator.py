@@ -335,6 +335,248 @@ def test_boilerplate_never_reinjected_in_primary_or_backup():
     print("PASS: test_boilerplate_never_reinjected_in_primary_or_backup")
 
 
+def test_a1_short_6_sources_reused_prompt_switches_angle_while_12_sources_stay_clean():
+    """
+    A1 (P1): With 6 short chunks, Batch 2 and resume slots preserve `reused_same_text=True`
+    through reindexing (S1..S6) and inject concise tier-specific angle hints into the prompt,
+    while >=12 distinct sources produce clean prompts with zero reuse hints.
+    """
+    svc = QuestionGeneratorService()
+    project = SimpleNamespace(id=21, student_id=9, title="Hệ thống Đặt Lịch Khám Bệnh Trực Tuyến")
+
+    # 1. 6 short chunks (each > 100 chars, < 600 chars -> alternate excerpt equals primary)
+    short_6 = _make_chunks(6)
+    primary_short, _ = svc._select_passage_slots(short_6, desired_count=12, exclude_chunk_ids=set())
+    assert len(primary_short) == 12
+    assert all(not s.reused_same_text for s in primary_short[:6])
+    assert all(s.reused_same_text and s.reuse_pass == 1 for s in primary_short[6:12])
+
+    batches_short = svc._plan_initial_batches(12, (0, 0, 0), primary_short)
+    assert len(batches_short) == 2
+    b1_slots, b1_plan = batches_short[0]
+    b2_slots, b2_plan = batches_short[1]
+    assert [s.ref for s in b2_slots] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+    assert all(not s.reused_same_text for s in b1_slots)
+    assert all(s.reused_same_text for s in b2_slots)
+
+    _, b1_prompt = svc._build_generation_prompts(project, b1_slots, b1_plan)
+    _, b2_prompt = svc._build_generation_prompts(project, b2_slots, b2_plan)
+    assert "Góc hỏi yêu cầu" not in b1_prompt
+    assert "Góc hỏi yêu cầu" in b2_prompt
+    assert "mức Khó" in b2_prompt
+    assert b1_prompt != b2_prompt
+
+    # 2. Missing ONLY Hard tier on 6 already-used short chunks -> resume prompt injects Hard angle hints
+    used_all_6 = {c.id for c in short_6}
+    resume_hard_slots, _ = svc._select_passage_slots(short_6, desired_count=3, exclude_chunk_ids=used_all_6)
+    assert len(resume_hard_slots) == 3
+    assert all(s.reused_same_text for s in resume_hard_slots)
+    hard_batches = svc._plan_initial_batches(12, (4, 6, 0), resume_hard_slots)
+    assert len(hard_batches) == 1
+    hb_slots, hb_plan = hard_batches[0]
+    assert hb_plan[QuestionDifficulty.HARD] >= 2
+    _, hard_prompt = svc._build_generation_prompts(project, hb_slots, hb_plan)
+    assert "mức Khó" in hard_prompt
+    assert "đánh đổi" in hard_prompt or "trade-off" in hard_prompt
+
+    # 3. Document with >= 12 distinct chunks -> NO reuse hints in either batch
+    long_14 = _make_chunks(14)
+    primary_long, _ = svc._select_passage_slots(long_14, desired_count=12, exclude_chunk_ids=set())
+    assert len(primary_long) == 12
+    assert all(not s.reused_same_text for s in primary_long)
+    batches_long = svc._plan_initial_batches(12, (0, 0, 0), primary_long)
+    for slots_i, plan_i in batches_long:
+        _, prompt_i = svc._build_generation_prompts(project, slots_i, plan_i)
+        assert "Góc hỏi yêu cầu" not in prompt_i
+
+    print("PASS: test_a1_short_6_sources_reused_prompt_switches_angle_while_12_sources_stay_clean")
+
+
+def test_a1_short_6_sources_timeout_resume_and_clear_draft():
+    """
+    A1 (P1) end-to-end: On a 6-short-chunk document, Batch 2 times out leaving 6 valid
+    questions in draft; resuming receives reused_same_text=True slots with Hard/Medium angle
+    hints, completes 12/12 distinct questions, and clears the draft.
+    """
+    svc = QuestionGeneratorService()
+    project = SimpleNamespace(id=22, student_id=9, title="Hệ thống Quản lý Học vụ Nhỏ")
+    short_6 = _make_chunks(6)
+
+    hard_angle_questions = [
+        "Nếu lượng sinh viên đăng ký tín chỉ tăng gấp 10 lần vào đầu kỳ, hệ thống học vụ sẽ nghẽn ở đâu và xử lý ra sao?",
+        "Đánh đổi giữa việc gộp chung và tách riêng cổng sinh viên, cổng cố vấn với phân hệ đào tạo là gì?",
+        "Khi dịch vụ xác thực JWT bị trễ hoặc mất kết nối với FastAPI microservices, rủi ro và phương án dự phòng ra sao?",
+        "Khóa giao dịch ACID trên PostgreSQL 3NF có thể gây deadlock khi nhiều sinh viên cùng đăng ký một lớp; em phòng ngừa thế nào?",
+        "Khi lưu bảng điểm PDF trên AWS S3, lỗ hổng phân quyền hoặc rò rỉ đường dẫn tạm nào có thể xảy ra và cách khắc phục?",
+        "Nếu bộ nhớ đệm Redis bị mất đồng bộ với cơ sở dữ liệu danh sách môn mở, em đảm bảo tính nhất quán dữ liệu bằng cách nào?",
+    ]
+
+    # Attempt 1: Batch 1 succeeds (6 Easy/Medium), Batch 2 times out -> 503 with 6 preserved
+    call_idx = {"n": 0}
+
+    def mock_attempt1(project, profile_data, slots, tier_plan, existing_questions):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            assert all(not s.reused_same_text for s in slots)
+            diffs = ["easy", "easy", "easy", "medium", "medium", "medium"]
+            return [_make_raw_item(s, d, i) for i, (s, d) in enumerate(zip(slots, diffs))]
+        raise httpx.ReadTimeout("Simulated timeout on batch 2 of short doc")
+
+    try:
+        _run_with_mocked_deps(svc, project, short_6, mock_attempt1)
+        raise AssertionError("Expected 503 timeout on Batch 2")
+    except QuestionGenerationError as err:
+        assert err.status_code == 503
+        assert err.verified == 6
+        assert err.can_resume is True
+
+    # Attempt 2: Resume -> slots MUST carry reused_same_text=True and angle hints in prompt
+    resume_prompts = []
+
+    def mock_attempt2(project, profile_data, slots, tier_plan, existing_questions):
+        assert all(s.reused_same_text for s in slots)
+        _, user_prompt = svc._build_generation_prompts(project, slots, tier_plan)
+        resume_prompts.append(user_prompt)
+        diffs = ["medium", "medium", "hard", "hard", "hard", "hard"][: len(slots)]
+        items = []
+        for idx, (s, d) in enumerate(zip(slots, diffs)):
+            chunk_pos = (s.chunk.id - 100) % len(hard_angle_questions)
+            items.append(
+                {
+                    "source_ref": s.ref,
+                    "question_text": hard_angle_questions[chunk_pos],
+                    "difficulty": d,
+                    "topic_competency": s.chunk.section_title,
+                    "expected_answer_outline": [
+                        f"Phân tích góc độ mới từ: {s.excerpt[:90]}",
+                        f"Nêu rõ rủi ro kỹ thuật và phương án kiểm chứng cho {s.chunk.section_title}",
+                    ],
+                }
+            )
+        return items
+
+    qset = _run_with_mocked_deps(svc, project, short_6, mock_attempt2)
+    assert len(resume_prompts) == 1
+    assert "Góc hỏi yêu cầu" in resume_prompts[0]
+    assert qset.total_questions == 12
+    assert qset.hard_count >= 2
+    assert len(svc._preserved_candidates) == 0
+    print("PASS: test_a1_short_6_sources_timeout_resume_and_clear_draft")
+
+
+def test_a2_administrative_only_never_returns_and_short_tech_preserved():
+    """
+    A2 (P2):
+    1. Purely administrative document (3 declarations) yields 0 primary & 0 backup slots and
+       raises insufficient_document_substance (422) without calling Ollama.
+    2. Clean chunks mixed with bibliography/cover/declaration keep in-text '[1] chỉ ra rằng...'
+       while never returning boilerplate in primary or backup.
+    3. Short technical chunks (< 100 chars, >= 30 chars) are retained when long chunks are absent,
+       while administrative declarations remain excluded.
+    """
+    svc = QuestionGeneratorService()
+    project = SimpleNamespace(id=23, student_id=9, title="Đề tài Kiểm thử A2")
+
+    declarations_only = [
+        SimpleNamespace(
+            id=501 + i,
+            document_id=1,
+            chunk_index=i,
+            section_title="Lời cam đoan",
+            page_number=i + 1,
+            text=f"Em xin cam đoan đây là công trình nghiên cứu độc lập của bản thân em (trang {i + 1}), không sao chép.",
+            embedding=None,
+        )
+        for i in range(3)
+    ]
+
+    # 1. Purely administrative -> 0 primary, 0 backup, truthful 422 without invoking Ollama
+    p_empty, b_empty = svc._select_passage_slots(declarations_only, desired_count=12, exclude_chunk_ids=set())
+    assert p_empty == [] and b_empty == []
+    backup_taken = svc._take_backup_slots([], 0, 6, declarations_only, set())
+    assert backup_taken == []
+
+    ollama_called = {"count": 0}
+
+    def _should_not_be_called(*args, **kwargs):
+        ollama_called["count"] += 1
+        return []
+
+    try:
+        _run_with_mocked_deps(svc, project, declarations_only, _should_not_be_called)
+        raise AssertionError("Expected insufficient_document_substance error")
+    except QuestionGenerationError as err:
+        assert err.status_code == 422
+        assert err.error_code == "insufficient_document_substance"
+        assert err.stop_reason == "insufficient_document_substance"
+        assert err.can_resume is False
+        assert ollama_called["count"] == 0
+
+    # 2. Body in-text citation '[1] chỉ ra rằng...' preserved alongside bibliography exclusion
+    in_text_cite = SimpleNamespace(
+        id=601,
+        document_id=1,
+        chunk_index=0,
+        section_title="Chương 2: Cơ sở lý thuyết",
+        page_number=12,
+        text="[1] chỉ ra rằng việc lập chỉ mục vector HNSW trong PostgreSQL giúp tăng tốc truy vấn ngữ nghĩa lên nhiều lần so với quét tuyến tính.",
+        embedding=None,
+    )
+    bib_chunk = SimpleNamespace(
+        id=602,
+        document_id=1,
+        chunk_index=1,
+        section_title="Tài liệu tham khảo",
+        page_number=65,
+        text="[1] Malkov & Yashunin, HNSW Graphs, 2018. https://arxiv.org/abs/1603.09320 [2] Vaswani et al., Attention Is All You Need, 2017.",
+        embedding=None,
+    )
+    p_mixed, b_mixed = svc._select_passage_slots(
+        [in_text_cite, bib_chunk] + declarations_only, desired_count=4, exclude_chunk_ids=set()
+    )
+    assert len(p_mixed) == 4
+    assert all(s.chunk.id == 601 for s in p_mixed)
+    bk_mixed = svc._take_backup_slots(
+        b_mixed, 0, 4, [in_text_cite, bib_chunk] + declarations_only, {601}
+    )
+    assert len(bk_mixed) == 4
+    assert all(s.chunk.id == 601 for s in bk_mixed)
+
+    # 3. Short technical snippets (< 100 chars, >= 30 chars) kept while declarations stay excluded
+    short_tech = [
+        SimpleNamespace(
+            id=701,
+            document_id=1,
+            chunk_index=0,
+            section_title="Kiến trúc",
+            page_number=4,
+            text="Backend FastAPI kết hợp PostgreSQL pgvector và Redis xử lý phản hồi 120ms.",
+            embedding=None,
+        ),
+        SimpleNamespace(
+            id=702,
+            document_id=1,
+            chunk_index=1,
+            section_title="Thuật toán",
+            page_number=5,
+            text="Mô hình Faster-Whisper int8 nhận dạng tiếng Việt tối ưu trên laptop 16GB RAM.",
+            embedding=None,
+        ),
+    ]
+    assert all(len(c.text) < 100 for c in short_tech)
+    p_short_tech, b_short_tech = svc._select_passage_slots(
+        short_tech + declarations_only, desired_count=4, exclude_chunk_ids=set()
+    )
+    assert len(p_short_tech) == 4
+    assert {s.chunk.id for s in p_short_tech} == {701, 702}
+    bk_short_tech = svc._take_backup_slots(
+        b_short_tech, 0, 4, short_tech + declarations_only, {701, 702}
+    )
+    assert len(bk_short_tech) == 4
+    assert {s.chunk.id for s in bk_short_tech} == {701, 702}
+    print("PASS: test_a2_administrative_only_never_returns_and_short_tech_preserved")
+
+
 if __name__ == "__main__":
     test_passage_selection_filters_boilerplate()
     test_boilerplate_never_reinjected_in_primary_or_backup()
@@ -344,4 +586,7 @@ if __name__ == "__main__":
     test_json_parser_recovers_truncated_output()
     test_transient_timeout_preserves_draft_and_resumes()
     test_allow_fallback_returns_12_questions()
+    test_a1_short_6_sources_reused_prompt_switches_angle_while_12_sources_stay_clean()
+    test_a1_short_6_sources_timeout_resume_and_clear_draft()
+    test_a2_administrative_only_never_returns_and_short_tech_preserved()
     print("ALL QUESTION GENERATOR TESTS PASSED!")

@@ -69,6 +69,22 @@ _RECOMMENDED_SECONDS: Dict[QuestionDifficulty, int] = {
     QuestionDifficulty.HARD: 150,
 }
 
+# Concise domain-agnostic angle hints used ONLY when a short source passage must be reused
+_REUSE_ANGLE_HINTS: Dict[QuestionDifficulty, Tuple[str, ...]] = {
+    QuestionDifficulty.EASY: (
+        "tập trung vào đối tượng sử dụng, đầu vào/đầu ra hoặc phạm vi áp dụng cụ thể nêu trong đoạn.",
+        "hỏi về vai trò và mối liên kết của thành phần này với bước trước hoặc sau trong quy trình.",
+    ),
+    QuestionDifficulty.MEDIUM: (
+        "tập trung vào lý do lựa chọn giải pháp, điều kiện ràng buộc hoặc cơ chế phối hợp giữa các thành phần.",
+        "hỏi về cách triển khai chi tiết, cách kiểm chứng kết quả hoặc xử lý trường hợp biên trong đoạn.",
+    ),
+    QuestionDifficulty.HARD: (
+        "hỏi phản biện về đánh đổi kỹ thuật (trade-off), hạn chế hiện tại hoặc điểm nghẽn khi tăng quy mô/tải.",
+        "đặt tình huống lỗi hoặc giả định thực tế và yêu cầu nêu phương án xử lý cùng tiêu chí kiểm chứng.",
+    ),
+}
+
 # Patterns for boilerplate filtering, hygiene, and minimal difficulty guardrails
 _BOILERPLATE_HEADING_RE = re.compile(
     r"(mục\s*lục|table\s+of\s+contents|danh\s*mục\s+(hình|bảng|từ\s+viết\s+tắt|ký\s+hiệu)"
@@ -172,6 +188,8 @@ class _SourceSlot:
     ref: str
     chunk: DocumentChunk
     excerpt: str
+    reused_same_text: bool = False
+    reuse_pass: int = 0
 
 
 class QuestionGenerationError(RuntimeError):
@@ -237,6 +255,8 @@ class QuestionGeneratorService:
     MAX_QUESTIONS: int = 15
     BATCH_SIZE: int = 6
     EXCERPT_LIMIT: int = 600
+    MIN_SUBSTANTIVE_CHARS: int = 100
+    MIN_SHORT_TECH_CHARS: int = 30
     NUM_CTX: int = 8192
     PRESERVED_TTL_SECONDS: float = 900.0
 
@@ -399,6 +419,25 @@ class QuestionGeneratorService:
             exclude_chunk_ids=used_chunk_ids,
         )
 
+        # A2: Never fabricate or prompt on cover/declaration/bibliography-only uploads
+        if not primary_slots and not pool:
+            raise QuestionGenerationError(
+                message=(
+                    "Tài liệu hiện tại không đủ nội dung chuyên môn để sinh câu hỏi "
+                    "(chỉ gồm trang bìa, lời cam đoan, mục lục hoặc tài liệu tham khảo). "
+                    "Vui lòng tải lên tệp chứa nội dung chính của đồ án."
+                ),
+                error_code="insufficient_document_substance",
+                status_code=422,
+                generation_id=generation_id,
+                minimum=clamped_target,
+                verified=0,
+                tier_counts={"easy": 0, "medium": 0, "hard": 0},
+                missing_by_tier={"easy": 3, "medium": 5, "hard": 4},
+                can_resume=False,
+                stop_reason="insufficient_document_substance",
+            )
+
         # Build initial batch plan (2 clean batches of 6 on a fresh 12-question run)
         initial_batches = self._plan_initial_batches(
             target_count=clamped_target,
@@ -408,6 +447,7 @@ class QuestionGeneratorService:
 
         cursor_backup = 0
         transient_error: Optional[Exception] = None
+        chunk_use_counts: Counter = Counter({cid: 1 for cid in used_chunk_ids})
 
         # Execute initial batches
         for batch_slots, tier_plan in initial_batches:
@@ -432,6 +472,7 @@ class QuestionGeneratorService:
 
             for slot in batch_slots:
                 used_chunk_ids.add(slot.chunk.id)
+                chunk_use_counts[slot.chunk.id] += 1
 
             self._verify_and_merge(
                 raw_items=raw_items,
@@ -453,6 +494,7 @@ class QuestionGeneratorService:
                     count=request_n,
                     fallback_chunks=active_chunks,
                     used_chunk_ids=used_chunk_ids,
+                    chunk_use_counts=chunk_use_counts,
                 )
                 topup_plan = self._pad_tier_plan(missing, len(topup_slots))
                 if topup_slots:
@@ -466,6 +508,7 @@ class QuestionGeneratorService:
                         )
                         for slot in topup_slots:
                             used_chunk_ids.add(slot.chunk.id)
+                            chunk_use_counts[slot.chunk.id] += 1
                         self._verify_and_merge(
                             raw_items=raw_items,
                             slots=topup_slots,
@@ -500,9 +543,10 @@ class QuestionGeneratorService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _is_boilerplate_chunk(chunk: DocumentChunk) -> bool:
+    def _is_administrative_boilerplate(chunk: DocumentChunk) -> bool:
+        """Identify purely procedural/front-matter/bibliography chunks regardless of length."""
         text = re.sub(r"\s+", " ", chunk.text or "").strip()
-        if len(text) < 100:
+        if not text:
             return True
         title = (chunk.section_title or "").strip()
         if title and _BOILERPLATE_HEADING_RE.search(title):
@@ -522,6 +566,77 @@ class QuestionGeneratorService:
         if _BOILERPLATE_HEADING_RE.search(head) and len(text) < 500:
             return True
         return False
+
+    @classmethod
+    def _is_boilerplate_chunk(cls, chunk: DocumentChunk) -> bool:
+        text = re.sub(r"\s+", " ", chunk.text or "").strip()
+        if len(text) < cls.MIN_SUBSTANTIVE_CHARS:
+            return True
+        return cls._is_administrative_boilerplate(chunk)
+
+    @classmethod
+    def _filter_usable_chunks(cls, chunks: Sequence[DocumentChunk]) -> List[DocumentChunk]:
+        """
+        Shared source filter for primary and backup selection:
+        1. Prefer non-administrative chunks >= MIN_SUBSTANTIVE_CHARS.
+        2. Only relax length (>= MIN_SHORT_TECH_CHARS) for genuine short technical content;
+           NEVER re-inject administrative front-matter, declarations, or bibliography blocks.
+        """
+        substantive = [c for c in chunks if not cls._is_boilerplate_chunk(c)]
+        if substantive:
+            return substantive
+        return [
+            c
+            for c in chunks
+            if not cls._is_administrative_boilerplate(c)
+            and len(re.sub(r"\s+", " ", c.text or "").strip()) >= cls.MIN_SHORT_TECH_CHARS
+        ]
+
+    def _build_slot_for_chunk(
+        self,
+        ref: str,
+        chunk: DocumentChunk,
+        already_used: bool,
+        reuse_pass: int = 0,
+    ) -> Optional[_SourceSlot]:
+        """
+        Build a source slot. If the chunk was already used, prefer a genuinely distinct
+        alternate excerpt window; only mark `reused_same_text=True` when the chunk is too
+        short to yield an alternate window and the exact same text must be reused.
+        """
+        text = chunk.text or ""
+        primary_ex = evidence_excerpt(text, focus=_SUBSTANTIVE_CUES, limit=self.EXCERPT_LIMIT)
+        if not primary_ex:
+            return None
+
+        if not already_used:
+            return _SourceSlot(
+                ref=ref,
+                chunk=chunk,
+                excerpt=primary_ex,
+                reused_same_text=False,
+                reuse_pass=0,
+            )
+
+        alt_ex = evidence_excerpt(
+            text, focus=_SUBSTANTIVE_CUES, limit=self.EXCERPT_LIMIT, alternate=True
+        )
+        if alt_ex and alt_ex != primary_ex and reuse_pass <= 1:
+            return _SourceSlot(
+                ref=ref,
+                chunk=chunk,
+                excerpt=alt_ex,
+                reused_same_text=False,
+                reuse_pass=0,
+            )
+
+        return _SourceSlot(
+            ref=ref,
+            chunk=chunk,
+            excerpt=primary_ex,
+            reused_same_text=True,
+            reuse_pass=max(1, reuse_pass),
+        )
 
     @staticmethod
     def _chunk_quality_score(chunk: DocumentChunk) -> float:
@@ -544,9 +659,9 @@ class QuestionGeneratorService:
             active_chunks,
             key=lambda c: (getattr(c, "document_id", 0) or 0, c.chunk_index, c.id),
         )
-        substantive = [c for c in ordered if not self._is_boilerplate_chunk(c)]
+        substantive = self._filter_usable_chunks(ordered)
         if not substantive:
-            substantive = [c for c in ordered if (c.text or "").strip()]
+            return [], []
 
         fresh = [c for c in substantive if c.id not in exclude_chunk_ids]
         if len(fresh) >= desired_count:
@@ -573,32 +688,54 @@ class QuestionGeneratorService:
                 selected.append(pick)
                 selected_ids.add(pick.id)
 
-        # Build primary slots (reuse alternate excerpt if document is very short)
+        # Build primary slots (prefer alternate excerpt window; mark reused_same_text when short)
         primary_slots: List[_SourceSlot] = []
-        for idx, ch in enumerate(selected, start=1):
-            ex = evidence_excerpt(ch.text or "", focus=_SUBSTANTIVE_CUES, limit=self.EXCERPT_LIMIT)
-            if ex:
-                primary_slots.append(_SourceSlot(ref=f"S{idx}", chunk=ch, excerpt=ex))
+        seen_in_primary: Counter = Counter({cid: 1 for cid in exclude_chunk_ids})
+        for ch in selected:
+            prior_uses = seen_in_primary[ch.id]
+            slot = self._build_slot_for_chunk(
+                ref=f"S{len(primary_slots) + 1}",
+                chunk=ch,
+                already_used=(prior_uses > 0),
+                reuse_pass=prior_uses,
+            )
+            if slot is not None:
+                primary_slots.append(slot)
+                seen_in_primary[ch.id] += 1
 
         if len(primary_slots) < desired_count and selected:
-            for ch in selected:
-                if len(primary_slots) >= desired_count:
+            while len(primary_slots) < desired_count:
+                added_this_round = False
+                for ch in selected:
+                    if len(primary_slots) >= desired_count:
+                        break
+                    prior_uses = seen_in_primary[ch.id]
+                    slot = self._build_slot_for_chunk(
+                        ref=f"S{len(primary_slots) + 1}",
+                        chunk=ch,
+                        already_used=True,
+                        reuse_pass=max(1, prior_uses),
+                    )
+                    if slot is not None:
+                        primary_slots.append(slot)
+                        seen_in_primary[ch.id] += 1
+                        added_this_round = True
+                if not added_this_round:
                     break
-                alt = evidence_excerpt(
-                    ch.text or "", focus=_SUBSTANTIVE_CUES, limit=self.EXCERPT_LIMIT, alternate=True
-                )
-                ex = alt or evidence_excerpt(ch.text or "", limit=self.EXCERPT_LIMIT)
-                if ex:
-                    primary_slots.append(_SourceSlot(ref=f"S{len(primary_slots) + 1}", chunk=ch, excerpt=ex))
 
         # Build backup pool from remaining unused substantive chunks
         remaining = [c for c in substantive if c.id not in selected_ids and c.id not in exclude_chunk_ids]
         remaining.sort(key=self._chunk_quality_score, reverse=True)
         backup_slots: List[_SourceSlot] = []
         for idx, ch in enumerate(remaining[:12], start=1):
-            ex = evidence_excerpt(ch.text or "", focus=_SUBSTANTIVE_CUES, limit=self.EXCERPT_LIMIT)
-            if ex:
-                backup_slots.append(_SourceSlot(ref=f"S{idx}", chunk=ch, excerpt=ex))
+            slot = self._build_slot_for_chunk(
+                ref=f"S{idx}",
+                chunk=ch,
+                already_used=False,
+                reuse_pass=0,
+            )
+            if slot is not None:
+                backup_slots.append(slot)
 
         return primary_slots[:desired_count], backup_slots
 
@@ -609,43 +746,59 @@ class QuestionGeneratorService:
         count: int,
         fallback_chunks: Sequence[DocumentChunk],
         used_chunk_ids: Set[int],
+        chunk_use_counts: Optional[Counter] = None,
     ) -> List[_SourceSlot]:
         chosen = list(backup_slots[start_idx : start_idx + count])
         chosen_ids = {s.chunk.id for s in chosen}
+        use_tracker: Counter = (
+            Counter(chunk_use_counts)
+            if chunk_use_counts is not None
+            else Counter({cid: 1 for cid in used_chunk_ids})
+        )
+        for s in chosen:
+            use_tracker[s.chunk.id] += 1
+
         if len(chosen) < count:
-            clean_chunks = [c for c in fallback_chunks if not self._is_boilerplate_chunk(c)]
+            clean_chunks = self._filter_usable_chunks(fallback_chunks)
             if not clean_chunks:
-                clean_chunks = [c for c in fallback_chunks if (c.text or "").strip()]
+                return self._reindex_slots(chosen)
             extras = [c for c in clean_chunks if c.id not in chosen_ids]
-            extras.sort(key=lambda c: (c.id in used_chunk_ids, -self._chunk_quality_score(c)))
+            extras.sort(key=lambda c: (use_tracker[c.id], -self._chunk_quality_score(c)))
             for ch in extras:
                 if len(chosen) >= count:
                     break
-                ex = evidence_excerpt(
-                    ch.text or "",
-                    focus=_SUBSTANTIVE_CUES,
-                    limit=self.EXCERPT_LIMIT,
-                    alternate=(ch.id in used_chunk_ids),
-                ) or evidence_excerpt(ch.text or "", limit=self.EXCERPT_LIMIT)
-                if ex:
-                    chosen.append(_SourceSlot(ref="S0", chunk=ch, excerpt=ex))
+                prior_uses = use_tracker[ch.id]
+                slot = self._build_slot_for_chunk(
+                    ref="S0",
+                    chunk=ch,
+                    already_used=(prior_uses > 0 or ch.id in used_chunk_ids),
+                    reuse_pass=max(1, prior_uses) if (prior_uses > 0 or ch.id in used_chunk_ids) else 0,
+                )
+                if slot is not None:
+                    chosen.append(slot)
                     chosen_ids.add(ch.id)
-            if len(chosen) < count:
+                    use_tracker[ch.id] += 1
+
+            while len(chosen) < count:
+                added_this_round = False
                 for ch in clean_chunks:
                     if len(chosen) >= count:
                         break
-                    ex = evidence_excerpt(
-                        ch.text or "",
-                        focus=_SUBSTANTIVE_CUES,
-                        limit=self.EXCERPT_LIMIT,
-                        alternate=True,
-                    ) or evidence_excerpt(ch.text or "", limit=self.EXCERPT_LIMIT)
-                    if ex:
-                        chosen.append(_SourceSlot(ref="S0", chunk=ch, excerpt=ex))
-        return [
-            _SourceSlot(ref=f"S{i}", chunk=s.chunk, excerpt=s.excerpt)
-            for i, s in enumerate(chosen, start=1)
-        ]
+                    prior_uses = max(1, use_tracker[ch.id])
+                    slot = self._build_slot_for_chunk(
+                        ref="S0",
+                        chunk=ch,
+                        already_used=True,
+                        reuse_pass=prior_uses,
+                    )
+                    if slot is not None:
+                        chosen.append(slot)
+                        use_tracker[ch.id] += 1
+                        added_this_round = True
+                if not added_this_round:
+                    break
+
+        return self._reindex_slots(chosen)
 
     # ------------------------------------------------------------------
     # Stage 2: 2-Batch planner + Ollama Structured Outputs call
@@ -712,7 +865,13 @@ class QuestionGeneratorService:
     @staticmethod
     def _reindex_slots(slots: Sequence[_SourceSlot]) -> List[_SourceSlot]:
         return [
-            _SourceSlot(ref=f"S{i}", chunk=s.chunk, excerpt=s.excerpt)
+            _SourceSlot(
+                ref=f"S{i}",
+                chunk=s.chunk,
+                excerpt=s.excerpt,
+                reused_same_text=s.reused_same_text,
+                reuse_pass=s.reuse_pass,
+            )
             for i, s in enumerate(slots, start=1)
         ]
 
@@ -741,15 +900,26 @@ class QuestionGeneratorService:
             plan[priority] += slot_count - sum(plan.values())
         return QuestionGeneratorService._fit_plan_to_slots(plan, slot_count)
 
-    def _call_ollama_generate_questions(
+    @staticmethod
+    def _slot_target_tiers(
+        tier_plan: Dict[QuestionDifficulty, int],
+        slot_count: int,
+    ) -> List[QuestionDifficulty]:
+        tiers: List[QuestionDifficulty] = []
+        for t in TIERS:
+            tiers.extend([t] * max(0, int(tier_plan.get(t, 0))))
+        if not tiers:
+            return [QuestionDifficulty.MEDIUM] * slot_count
+        while len(tiers) < slot_count:
+            tiers.append(tiers[-1])
+        return tiers[:slot_count]
+
+    def _build_generation_prompts(
         self,
         project: ThesisProject,
-        profile_data: Optional[KnowledgeProfileData],
         slots: List[_SourceSlot],
         tier_plan: Dict[QuestionDifficulty, int],
-        existing_questions: Sequence[str],
-    ) -> List[Dict[str, Any]]:
-        """Call Ollama /api/chat with Pydantic Structured Outputs for 1 batch of <=6 slots."""
+    ) -> Tuple[str, str]:
         total = len(slots)
         plan_parts = [
             f"{tier_plan[t]} câu {t.value} ({_TIER_LABEL_VI[t]})"
@@ -757,11 +927,20 @@ class QuestionGeneratorService:
             if tier_plan.get(t, 0) > 0
         ]
         plan_text = ", ".join(plan_parts)
+        slot_tiers = self._slot_target_tiers(tier_plan, total)
 
-        sources_block = "\n\n".join(
-            f"[{s.ref}] (Mục: {s.chunk.section_title or 'Nội dung đồ án'}, Trang: {s.chunk.page_number or '?'})\n{s.excerpt}"
-            for s in slots
-        )
+        source_blocks: List[str] = []
+        for s, target_tier in zip(slots, slot_tiers):
+            header = f"[{s.ref}] (Mục: {s.chunk.section_title or 'Nội dung đồ án'}, Trang: {s.chunk.page_number or '?'})"
+            if s.reused_same_text:
+                hints = _REUSE_ANGLE_HINTS[target_tier]
+                angle = hints[max(0, s.reuse_pass - 1) % len(hints)]
+                angle_line = f"\nGóc hỏi yêu cầu cho {s.ref} (mức {_TIER_LABEL_VI[target_tier]} — nguồn ngắn dùng lại): {angle}"
+            else:
+                angle_line = ""
+            source_blocks.append(f"{header}{angle_line}\n{s.excerpt}")
+
+        sources_block = "\n\n".join(source_blocks)
 
         system_prompt = (
             "Bạn là giảng viên hội đồng chấm bảo vệ đồ án tốt nghiệp đại học tại Việt Nam.\n"
@@ -781,6 +960,22 @@ class QuestionGeneratorService:
             f"Yêu cầu: Sinh đúng {total} câu hỏi (mỗi đoạn S1..S{total} đúng 1 câu), "
             f"phân bổ độ khó: {plan_text}.\n\n"
             f"CÁC ĐOẠN TÀI LIỆU NGUỒN:\n{sources_block}"
+        )
+        return system_prompt, user_prompt
+
+    def _call_ollama_generate_questions(
+        self,
+        project: ThesisProject,
+        profile_data: Optional[KnowledgeProfileData],
+        slots: List[_SourceSlot],
+        tier_plan: Dict[QuestionDifficulty, int],
+        existing_questions: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        """Call Ollama /api/chat with Pydantic Structured Outputs for 1 batch of <=6 slots."""
+        system_prompt, user_prompt = self._build_generation_prompts(
+            project=project,
+            slots=slots,
+            tier_plan=tier_plan,
         )
 
         payload = {
