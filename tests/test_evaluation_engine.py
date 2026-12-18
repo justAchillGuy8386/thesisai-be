@@ -466,11 +466,29 @@ def test_5_api_endpoints():
     assert answer.audio_status == "purged"
     print("PASS: POST /sessions/{session_id}/questions/{question_id}/purge-audio successfully deleted physical audio and updated status.")
 
-    # 5. Test POST /privacy/purge-expired-audios
-    resp_maint = client.post("/api/privacy/purge-expired-audios", headers=headers)
+    # 5. Test POST /privacy/purge-expired-audios (P1a: admin-only; student must receive 403)
+    resp_maint_student = client.post("/api/privacy/purge-expired-audios", headers=headers)
+    assert resp_maint_student.status_code == 403
+
+    admin_user = User(
+        email="api_test_admin@test.com",
+        password_hash=hash_password("secret123"),
+        name="Quản trị viên Hệ thống",
+        role="admin",
+        is_active=True,
+    )
+    db.add(admin_user)
+    db.commit()
+    db.refresh(admin_user)
+    admin_token = create_access_token(
+        data={"sub": str(admin_user.id), "email": admin_user.email, "role": admin_user.role}
+    )
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    resp_maint = client.post("/api/privacy/purge-expired-audios", headers=admin_headers)
     assert resp_maint.status_code == 200
     assert "purged_count" in resp_maint.json()
-    print("PASS: POST /privacy/purge-expired-audios maintenance endpoint executed successfully.")
+    print("PASS: POST /privacy/purge-expired-audios enforced admin-only RBAC and executed successfully.")
 
     db.close()
 

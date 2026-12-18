@@ -13,26 +13,40 @@ Acceptance criteria verified:
 5. POST /api/privacy/purge-expired-audios purges expired audio across BOTH Mode A and Mode B,
    while preserving newly re-recorded audio in an older Mode B session.
 """
+import asyncio
 import datetime
 import io
 import json
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from fastapi.testclient import TestClient
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
+from app.main import _periodic_audio_purge_loop, app
 from app.models.answer import Answer
 from app.models.presentation_run import PresentationRun
 from app.models.project import ThesisProject
 from app.models.question import Question
 from app.models.session import PracticeSession
+from app.models.slide_event import PresentationSlideEvent
 from app.models.user import User
-from app.services.audio_privacy_service import audio_privacy_service
+from app.services.audio_analysis_service import audio_analysis_service
+from app.services.audio_privacy_service import (
+    audio_privacy_service,
+    run_scheduled_audio_purge_once,
+)
+from app.services.embedding_service import embedding_service
+from app.services.presentation_evaluation_service import presentation_evaluation_service
 from app.services.presentation_processing_pipeline import presentation_processing_pipeline
+from app.services.presentation_timing_service import align_transcript_to_slides
+from app.services.stt_service import stt_service
+from tests.conftest import bind_test_database
 
 
 def _seed_student_and_project(db, email: str = "d2_student@student.edu.vn"):
@@ -240,9 +254,35 @@ def test_d2_maintenance_endpoint_purges_both_modes_and_rerecord_resets_clock(
     db_session, test_session_factory, api_client
 ):
     student, project = _seed_student_and_project(db_session, email="d2_endpoint@student.edu.vn")
+    lecturer = User(
+        email="d2_lecturer@lecturer.edu.vn",
+        name="Giảng Viên Kiểm Thử P1a",
+        role="lecturer",
+        password_hash=hash_password("password123"),
+        is_active=True,
+    )
+    admin = User(
+        email="d2_admin@admin.edu.vn",
+        name="Quản Trị Viên Kiểm Thử P1a",
+        role="admin",
+        password_hash=hash_password("password123"),
+        is_active=True,
+    )
+    db_session.add_all([lecturer, admin])
+    db_session.commit()
+    db_session.refresh(lecturer)
+    db_session.refresh(admin)
+
     now = datetime.datetime.utcnow()
-    token = create_access_token({"sub": str(student.id), "email": student.email, "role": student.role})
-    headers = {"Authorization": f"Bearer {token}"}
+    student_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(student.id), 'email': student.email, 'role': student.role})}"
+    }
+    lecturer_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(lecturer.id), 'email': lecturer.email, 'role': lecturer.role})}"
+    }
+    admin_headers = {
+        "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': admin.role})}"
+    }
 
     orig_storage = settings.STORAGE_DIR
     orig_process = presentation_processing_pipeline.process_presentation
@@ -341,7 +381,7 @@ def test_d2_maintenance_endpoint_purges_both_modes_and_rerecord_resets_clock(
             ])
             res_rerecord = api_client.post(
                 f"/api/practice/sessions/{old_session.id}/presentation/submit",
-                headers=headers,
+                headers=student_headers,
                 files={"file": ("new_take.webm", io.BytesIO(b"\x1a\x45\xdf\xa3" + b"N" * 512), "audio/webm")},
                 data={"events_json": events_json, "duration_seconds": "30.0"},
             )
@@ -352,8 +392,30 @@ def test_d2_maintenance_endpoint_purges_both_modes_and_rerecord_resets_clock(
             assert old_run.audio_path and os.path.exists(old_run.audio_path)
             assert not old_replaced_file.exists(), "Re-recording should clean up replaced file"
 
-            # Trigger maintenance endpoint -> must purge exactly 2 (1 Mode A + 1 expired Mode B)
-            res_purge = api_client.post("/api/privacy/purge-expired-audios", headers=headers)
+            # P1a RBAC checks: unauthenticated -> 401, student -> 403, lecturer -> 403
+            # Files and DB rows MUST stay completely untouched when access is denied.
+            res_unauth = api_client.post("/api/privacy/purge-expired-audios")
+            assert res_unauth.status_code == 401
+
+            res_student_denied = api_client.post(
+                "/api/privacy/purge-expired-audios", headers=student_headers
+            )
+            assert res_student_denied.status_code == 403
+
+            res_lecturer_denied = api_client.post(
+                "/api/privacy/purge-expired-audios", headers=lecturer_headers
+            )
+            assert res_lecturer_denied.status_code == 403
+
+            assert expired_mode_a_file.is_file()
+            assert expired_mode_b_file.is_file()
+            db_session.refresh(expired_answer)
+            db_session.refresh(expired_mode_b_run)
+            assert expired_answer.audio_status == "active"
+            assert expired_mode_b_run.audio_status == "active"
+
+            # Trigger maintenance endpoint as admin -> must purge exactly 2 (1 Mode A + 1 expired Mode B)
+            res_purge = api_client.post("/api/privacy/purge-expired-audios", headers=admin_headers)
             assert res_purge.status_code == 200, res_purge.text
             assert res_purge.json()["purged_count"] == 2
 
@@ -370,10 +432,434 @@ def test_d2_maintenance_endpoint_purges_both_modes_and_rerecord_resets_clock(
             assert old_run.audio_status == "active"
             assert old_run.audio_path and os.path.exists(old_run.audio_path)
 
-            # Calling maintenance endpoint again is idempotent
-            res_purge_2 = api_client.post("/api/privacy/purge-expired-audios", headers=headers)
+            # Student can STILL manually purge their own session audio (owner permission preserved!)
+            res_owner_purge = api_client.post(
+                f"/api/practice/sessions/{old_session.id}/purge-all-audio",
+                headers=student_headers,
+            )
+            assert res_owner_purge.status_code == 200, res_owner_purge.text
+            assert res_owner_purge.json()["purged_count"] == 1
+            db_session.refresh(old_run)
+            assert old_run.audio_status == "purged"
+
+            # Calling maintenance endpoint again as admin is idempotent
+            res_purge_2 = api_client.post("/api/privacy/purge-expired-audios", headers=admin_headers)
             assert res_purge_2.status_code == 200
             assert res_purge_2.json()["purged_count"] == 0
     finally:
         settings.STORAGE_DIR = orig_storage
         presentation_processing_pipeline.process_presentation = orig_process
+
+
+def test_p1_rerecord_during_purge_recheck_protects_new_audio(db_session):
+    """
+    P1b safety guard: if a student re-records an expired Mode B run right after candidate
+    selection (path changes / status becomes queued / updated_at refreshed), the conditional
+    UPDATE claim returns 0 and the newly uploaded file is NEVER deleted.
+    """
+    _, project = _seed_student_and_project(db_session, email="p1_race_guard@student.edu.vn")
+    now = datetime.datetime.utcnow()
+
+    with tempfile.TemporaryDirectory(prefix="thesisai_p1_race_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        old_file = tmp_path / "old_take.webm"
+        new_file = tmp_path / "new_take.webm"
+        old_file.write_bytes(b"OLD_TAKE" * 20)
+        new_file.write_bytes(b"NEW_TAKE" * 20)
+
+        _, run = _create_mode_b_run(
+            db_session,
+            project.id,
+            old_file,
+            processing_status="completed",
+            created_at=now - datetime.timedelta(hours=48),
+            updated_at=now - datetime.timedelta(hours=30),
+        )
+
+        # Simulate re-recording updating the DB row to new_file + queued right before purge claim
+        run.audio_path = str(new_file)
+        run.processing_status = "queued"
+        run.updated_at = now
+        db_session.commit()
+
+        purged = audio_privacy_service.purge_expired_audio_recordings(db_session, retention_hours=24)
+        assert purged == 0
+        assert new_file.is_file(), "Newly re-recorded file must never be deleted"
+        db_session.refresh(run)
+        assert run.audio_status == "active"
+        assert run.audio_path == str(new_file)
+
+
+def test_p0_p1_intersection_48h_interrupted_runs_recovered_then_purged_on_lifespan(
+    test_session_factory,
+):
+    """
+    Verify P0 -> P1 startup order on 48h-old interrupted Mode B runs:
+    - Run A ('evaluating', 48h old, full saved transcript + expired audio file):
+      P0 recovers to 'failed' preserving updated_at=48h ago; P1 purges the expired audio
+      while keeping transcript/timing/metrics intact; retry returns 200 with 0 Whisper calls.
+    - Run B ('transcribing', 48h old, NO transcript + expired audio file):
+      P0 recovers to 'failed' preserving updated_at=48h ago; P1 purges the expired audio;
+      retry returns 400 (needs re-record) and new submit returns 200.
+    """
+    import re
+
+    orig_storage = settings.STORAGE_DIR
+    orig_transcribe = stt_service.transcribe_audio
+    orig_analyze = audio_analysis_service.analyze_speech
+    orig_embed = embedding_service.embed_batch
+    orig_ollama = presentation_evaluation_service._post_ollama_chat
+
+    whisper_calls = {"count": 0}
+
+    def _mock_whisper(audio_path, language="vi", initial_prompt=None):
+        whisper_calls["count"] += 1
+        return {
+            "full_text": "Em trình bày lại mục tiêu và kiến trúc của hệ thống bảo vệ đồ án.",
+            "duration": 36.0,
+            "segments": [
+                {"start": 1.0, "end": 16.0, "text": "Em trình bày lại mục tiêu của hệ thống bảo vệ đồ án."},
+                {"start": 18.0, "end": 35.0, "text": "Tiếp theo là kiến trúc backend sử dụng FastAPI và PostgreSQL."},
+            ],
+        }
+
+    def _mock_ollama(system_prompt, user_prompt, schema, num_predict):
+        if "slides" in (schema.get("properties") or {}):
+            indices = sorted({int(m) for m in re.findall(r"Slide\s+(\d+)", user_prompt)}) or [1, 2]
+            return json.dumps(
+                {
+                    "slides": [
+                        {
+                            "slide_index": idx,
+                            "alignment_status": "aligned",
+                            "comment": f"Nội dung Slide {idx} trình bày rõ ràng.",
+                            "thesis_comparison": "Khớp tài liệu đồ án.",
+                            "suggestion": "Bổ sung số liệu minh họa.",
+                        }
+                        for idx in indices
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "overall_score": 8.0,
+                "structure_feedback": "Bố cục rõ ràng.",
+                "transition_feedback": "Chuyển ý tự nhiên.",
+                "results_explanation_feedback": "Giải thích kết quả đầy đủ.",
+                "overall_summary": "Bài thuyết trình tốt.",
+                "improvements": ["Bổ sung thêm biểu đồ so sánh."],
+            },
+            ensure_ascii=False,
+        )
+
+    stt_service.transcribe_audio = _mock_whisper
+    audio_analysis_service.analyze_speech = lambda audio_path, transcript: {
+        "speaking_rate_wpm": 130.0,
+        "hesitation_pauses_count": 0,
+        "fluency_score": 8.5,
+    }
+    embedding_service.embed_batch = lambda texts, batch_size=16: [
+        embedding_service._fallback_embedding(t) for t in texts
+    ]
+    presentation_evaluation_service._post_ollama_chat = _mock_ollama
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="thesisai_p0_p1_join_") as tmp_dir:
+            settings.STORAGE_DIR = tmp_dir
+            tmp_path = Path(tmp_dir)
+            old_48h = (datetime.datetime.utcnow() - datetime.timedelta(hours=48)).replace(microsecond=0)
+
+            audio_with_transcript = tmp_path / "old_eval_audio.webm"
+            audio_with_transcript.write_bytes(b"\x1a\x45\xdf\xa3" + b"E" * 1024)
+            audio_without_transcript = tmp_path / "old_stt_audio.webm"
+            audio_without_transcript.write_bytes(b"\x1a\x45\xdf\xa3" + b"S" * 1024)
+
+            saved_segments = [
+                {"start": 1.0, "end": 16.0, "text": "Giới thiệu mục tiêu nghiên cứu của đồ án tốt nghiệp."},
+                {"start": 18.0, "end": 35.0, "text": "Thiết kế kiến trúc backend FastAPI kết hợp PostgreSQL."},
+            ]
+            saved_timing, saved_slide_transcripts = align_transcript_to_slides(
+                segments=saved_segments,
+                events=[
+                    {"slide_index": 1, "elapsed_ms": 0, "event_type": "start"},
+                    {"slide_index": 2, "elapsed_ms": 17000, "event_type": "next"},
+                ],
+                total_slides=2,
+                actual_duration_seconds=36.0,
+            )
+
+            db = test_session_factory()
+            try:
+                student, project = _seed_student_and_project(db, email="p0_p1_join@student.edu.vn")
+                headers = {
+                    "Authorization": f"Bearer {create_access_token({'sub': str(student.id), 'email': student.email, 'role': student.role})}"
+                }
+
+                s_with_tr, r_with_tr = _create_mode_b_run(
+                    db,
+                    project.id,
+                    audio_with_transcript,
+                    processing_status="evaluating",
+                    created_at=old_48h,
+                    updated_at=old_48h,
+                    with_report_data=False,
+                )
+                r_with_tr.transcript = "Giới thiệu mục tiêu nghiên cứu. Thiết kế kiến trúc backend FastAPI."
+                r_with_tr.transcript_segments = saved_segments
+                r_with_tr.slide_transcripts = saved_slide_transcripts
+                r_with_tr.timing_metrics = saved_timing
+                r_with_tr.speech_metrics = {"speaking_rate_wpm": 126.0, "fluency_score": 8.2}
+                db.add_all([
+                    PresentationSlideEvent(session_id=s_with_tr.id, slide_index=1, event_type="start", elapsed_ms=0),
+                    PresentationSlideEvent(session_id=s_with_tr.id, slide_index=2, event_type="next", elapsed_ms=17000),
+                ])
+
+                s_no_tr, r_no_tr = _create_mode_b_run(
+                    db,
+                    project.id,
+                    audio_without_transcript,
+                    processing_status="transcribing",
+                    created_at=old_48h,
+                    updated_at=old_48h,
+                    with_report_data=False,
+                )
+                db.add_all([
+                    PresentationSlideEvent(session_id=s_no_tr.id, slide_index=1, event_type="start", elapsed_ms=0),
+                    PresentationSlideEvent(session_id=s_no_tr.id, slide_index=2, event_type="next", elapsed_ms=17000),
+                ])
+                db.commit()
+                # Reset updated_at to old_48h after seeding report fields (bypassing ORM onupdate)
+                db.query(PresentationRun).filter(
+                    PresentationRun.id.in_([r_with_tr.id, r_no_tr.id])
+                ).update({PresentationRun.updated_at: old_48h}, synchronize_session=False)
+                db.commit()
+
+                s_with_tr_id, r_with_tr_id = s_with_tr.id, r_with_tr.id
+                s_no_tr_id, r_no_tr_id = s_no_tr.id, r_no_tr.id
+            finally:
+                db.close()
+
+            # Start real lifespan with BOTH P0 recovery AND P1 startup audio purge enabled
+            with bind_test_database(
+                test_session_factory,
+                enable_startup_recovery=True,
+                enable_periodic_purge=True,
+            ):
+                with TestClient(app) as client:
+                    vdb = test_session_factory()
+                    try:
+                        run_a = vdb.get(PresentationRun, r_with_tr_id)
+                        run_b = vdb.get(PresentationRun, r_no_tr_id)
+
+                        # Both recovered to failed AND expired 48h audio files purged immediately
+                        assert run_a.processing_status == "failed"
+                        assert run_a.audio_status == "purged"
+                        assert run_a.audio_path is None
+                        assert not audio_with_transcript.exists()
+                        assert run_a.transcript is not None
+                        assert run_a.slide_transcripts == saved_slide_transcripts
+
+                        assert run_b.processing_status == "failed"
+                        assert run_b.audio_status == "purged"
+                        assert run_b.audio_path is None
+                        assert not audio_without_transcript.exists()
+                    finally:
+                        vdb.close()
+
+                    # Run A still has full transcript -> retry succeeds with 0 Whisper calls!
+                    res_a = client.post(
+                        f"/api/practice/sessions/{s_with_tr_id}/presentation/retry",
+                        headers=headers,
+                    )
+                    assert res_a.status_code == 200, res_a.text
+                    assert whisper_calls["count"] == 0
+
+                    # Run B has neither audio nor transcript -> retry returns 400, re-submit returns 200
+                    res_b_retry = client.post(
+                        f"/api/practice/sessions/{s_no_tr_id}/presentation/retry",
+                        headers=headers,
+                    )
+                    assert res_b_retry.status_code == 400
+                    assert "thu âm lại" in res_b_retry.json()["detail"].lower()
+
+                    events_json = json.dumps([
+                        {"slide_index": 1, "elapsed_ms": 0, "event_type": "start"},
+                        {"slide_index": 2, "elapsed_ms": 17000, "event_type": "next"},
+                    ])
+                    res_b_submit = client.post(
+                        f"/api/practice/sessions/{s_no_tr_id}/presentation/submit",
+                        headers=headers,
+                        files={"file": ("new_take.webm", io.BytesIO(b"\x1a\x45\xdf\xa3" + b"R" * 512), "audio/webm")},
+                        data={"events_json": events_json, "duration_seconds": "36.0"},
+                    )
+                    assert res_b_submit.status_code == 200, res_b_submit.text
+                    assert whisper_calls["count"] == 1
+    finally:
+        settings.STORAGE_DIR = orig_storage
+        stt_service.transcribe_audio = orig_transcribe
+        audio_analysis_service.analyze_speech = orig_analyze
+        embedding_service.embed_batch = orig_embed
+        presentation_evaluation_service._post_ollama_chat = orig_ollama
+
+
+def test_p1_periodic_scheduler_two_sweeps_error_recovery_concurrent_admin_and_shutdown(
+    test_session_factory, api_client
+):
+    """
+    Verify P1b scheduler without waiting 60 minutes:
+    1. Trigger 2 consecutive sweeps via asyncio.Event:
+       - Sweep 1 fails with a simulated error -> logged, scheduler survives.
+       - Sweep 2 succeeds and purges expired audio file on disk + DB.
+    2. Concurrent scheduled sweep + manual admin endpoint share `_purge_lock` safely.
+    3. Clean shutdown: setting `stop_event` while a sweep is running waits for it to finish.
+    """
+    db = test_session_factory()
+    try:
+        _, project = _seed_student_and_project(db, email="p1_sched@student.edu.vn")
+        admin = User(
+            email="p1_sched_admin@admin.edu.vn",
+            name="Admin Scheduler Test",
+            role="admin",
+            password_hash=hash_password("password123"),
+            is_active=True,
+        )
+        db.add(admin)
+        db.commit()
+        db.refresh(admin)
+        admin_headers = {
+            "Authorization": f"Bearer {create_access_token({'sub': str(admin.id), 'email': admin.email, 'role': admin.role})}"
+        }
+        project_id = project.id
+    finally:
+        db.close()
+
+    now = datetime.datetime.utcnow()
+
+    with tempfile.TemporaryDirectory(prefix="thesisai_p1_sched_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        f1 = tmp_path / "sched_expired_1.webm"
+        f2 = tmp_path / "sched_expired_2.webm"
+        f1.write_bytes(b"SCHED_AUDIO_1" * 20)
+        f2.write_bytes(b"SCHED_AUDIO_2" * 20)
+
+        seed_db = test_session_factory()
+        try:
+            _, run1 = _create_mode_b_run(
+                seed_db,
+                project_id,
+                f1,
+                processing_status="completed",
+                created_at=now - datetime.timedelta(hours=30),
+                updated_at=now - datetime.timedelta(hours=26),
+            )
+            _, run2 = _create_mode_b_run(
+                seed_db,
+                project_id,
+                f2,
+                processing_status="completed",
+                created_at=now - datetime.timedelta(hours=30),
+                updated_at=now - datetime.timedelta(hours=26),
+            )
+            run1_id, run2_id = run1.id, run2.id
+        finally:
+            seed_db.close()
+
+        sweep_events = []
+        sweep3_started = threading.Event()
+        allow_sweep3_finish = threading.Event()
+        sweep3_finished = threading.Event()
+
+        def _controlled_purge() -> int:
+            call_num = len(sweep_events) + 1
+            if call_num == 1:
+                sweep_events.append("fail_1")
+                raise RuntimeError("Simulated transient DB failure on sweep 1")
+            if call_num == 2:
+                purged = run_scheduled_audio_purge_once(retention_hours=24)
+                sweep_events.append(f"ok_2:{purged}")
+                return purged
+            sweep_events.append("start_3")
+            sweep3_started.set()
+            allow_sweep3_finish.wait(timeout=5.0)
+            purged = run_scheduled_audio_purge_once(retention_hours=24)
+            sweep_events.append(f"done_3:{purged}")
+            sweep3_finished.set()
+            return purged
+
+        async def _drive_scheduler():
+            stop_event = asyncio.Event()
+            trigger_event = asyncio.Event()
+            task = asyncio.create_task(
+                _periodic_audio_purge_loop(
+                    stop_event=stop_event,
+                    interval_seconds=3600.0,
+                    purge_fn=_controlled_purge,
+                    trigger_event=trigger_event,
+                )
+            )
+            try:
+                # Sweep 1: fails -> loop must survive!
+                await asyncio.sleep(0.02)
+                trigger_event.set()
+                for _ in range(50):
+                    if len(sweep_events) >= 1:
+                        break
+                    await asyncio.sleep(0.02)
+                assert sweep_events == ["fail_1"]
+                assert not task.done(), "Scheduler loop must stay alive after a sweep error"
+
+                # Sweep 2: succeeds and runs concurrently with manual admin endpoint
+                admin_result = {}
+
+                def _call_admin_endpoint():
+                    r = api_client.post("/api/privacy/purge-expired-audios", headers=admin_headers)
+                    admin_result["status"] = r.status_code
+                    admin_result["purged_count"] = r.json()["purged_count"]
+
+                admin_thread = threading.Thread(target=_call_admin_endpoint)
+                admin_thread.start()
+                trigger_event.set()
+                for _ in range(100):
+                    if len(sweep_events) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                admin_thread.join(timeout=5.0)
+
+                assert admin_result["status"] == 200
+                sched_purged = int(sweep_events[1].split(":")[1])
+                assert sched_purged + admin_result["purged_count"] == 2, (
+                    f"Expected exactly 2 total purges across scheduled ({sched_purged}) "
+                    f"and admin ({admin_result['purged_count']})"
+                )
+
+                # Sweep 3 + clean shutdown while in-flight
+                trigger_event.set()
+                for _ in range(50):
+                    if sweep3_started.is_set():
+                        break
+                    await asyncio.sleep(0.02)
+                assert sweep3_started.is_set()
+
+                # Signal shutdown while sweep 3 is still running -> task must wait for it
+                stop_event.set()
+                await asyncio.sleep(0.05)
+                assert not task.done(), "Shutdown must wait for in-flight sweep to complete"
+                allow_sweep3_finish.set()
+                await asyncio.wait_for(task, timeout=5.0)
+                assert sweep3_finished.is_set()
+            finally:
+                allow_sweep3_finish.set()
+                stop_event.set()
+                if not task.done():
+                    await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(_drive_scheduler())
+
+        assert not f1.exists() and not f2.exists()
+        vdb = test_session_factory()
+        try:
+            assert vdb.get(PresentationRun, run1_id).audio_status == "purged"
+            assert vdb.get(PresentationRun, run2_id).audio_status == "purged"
+        finally:
+            vdb.close()

@@ -1,4 +1,4 @@
-﻿from typing import Generator, Optional
+from typing import Generator, Optional
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
@@ -65,5 +65,15 @@ def require_lecturer(current_user: User = Depends(get_current_user)) -> User:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Quyền truy cập bị từ chối: Chức năng này chỉ dành cho giảng viên.",
+        )
+    return current_user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Dependency ensuring current user has admin role."""
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Quyền truy cập bị từ chối: Chức năng này chỉ dành cho quản trị viên.",
         )
     return current_user

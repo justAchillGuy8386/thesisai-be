@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.user import User
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_admin
 from app.schemas.answer import AnswerSubmitResponse, AnswerDetailResponse
 from app.schemas.evaluation import AnswerEvaluationResponse
 from app.repositories.session_repo import session_repo
@@ -445,11 +445,11 @@ def purge_question_audio(
 
 @router.post(
     "/privacy/purge-expired-audios",
-    summary="Tiêu hủy hàng loạt các tệp ghi âm giọng nói đã hết hạn (> 24 giờ)",
+    summary="Tiêu hủy hàng loạt các tệp ghi âm giọng nói đã hết hạn (> 24 giờ) — chỉ Admin",
 )
 def purge_expired_audio_recordings(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     """
     Tiến trình bảo trì định kỳ quét và xóa các tệp âm thanh đã vượt quá thời hạn lưu giữ.

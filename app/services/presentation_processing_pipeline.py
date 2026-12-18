@@ -36,6 +36,133 @@ from app.services.stt_service import stt_service
 
 logger = logging.getLogger(__name__)
 
+INTERRUPTED_PRESENTATION_STATUSES = ("queued", "transcribing", "evaluating")
+PRESENTATION_JOB_TYPES = (
+    "presentation_stt",
+    "presentation_audio_metrics",
+    "presentation_evaluation",
+)
+INCOMPLETE_JOB_STATUSES = ("queued", "running", "retrying")
+INTERRUPTED_RECOVERY_MESSAGE = (
+    "Buổi thuyết trình bị gián đoạn khi máy chủ khởi động lại. "
+    "Bạn có thể bấm Chạy lại để tiếp tục."
+)
+INTERRUPTED_RERECORD_MESSAGE = (
+    "Buổi thuyết trình bị gián đoạn khi máy chủ khởi động lại và không còn "
+    "tệp âm thanh hoặc bản gỡ băng để tiếp tục. Vui lòng thu âm lại."
+)
+
+
+def recover_interrupted_presentation_runs(
+    db_session: Optional[Session] = None,
+) -> Dict[str, int]:
+    """
+    Single-process startup recovery for Mode B (Full Slide Presentation).
+
+    When the single backend process terminates unexpectedly while a Mode B run is in
+    queued/transcribing/evaluating, the in-memory BackgroundTasks worker is gone while
+    the DB status stays active (blocking retry/re-submit with HTTP 409 forever).
+
+    Called ONCE during FastAPI lifespan startup before serving requests:
+    - Marks interrupted PresentationRuns as 'failed' while preserving their original
+      updated_at timestamp (so restarts never extend audio retention) and all saved
+      audio, transcript, timing, speech metrics, slide events, and evaluation data.
+    - Marks matching incomplete Mode B ProcessingJobs (answer_id IS NULL, presentation_*
+      types, status in queued/running/retrying) as 'failed' with error_code='worker_interrupted'
+      in the same transaction, leaving completed jobs and all Mode A jobs untouched.
+    - Idempotent: calling again on the same data updates 0 runs and 0 jobs.
+    """
+    is_internal_session = db_session is None
+    db = db_session or SessionLocal()
+
+    try:
+        interrupted_runs = (
+            db.query(PresentationRun)
+            .filter(
+                PresentationRun.processing_status.in_(INTERRUPTED_PRESENTATION_STATUSES)
+            )
+            .all()
+        )
+        if not interrupted_runs:
+            logger.info("Mode B startup recovery: 0 interrupted presentation runs found.")
+            return {"recovered_runs": 0, "failed_jobs": 0}
+
+        recovered_session_ids: List[int] = []
+        for run in interrupted_runs:
+            has_saved_transcript = (
+                run.transcript is not None
+                and run.transcript_segments is not None
+                and run.slide_transcripts is not None
+            )
+            has_active_audio = (
+                run.audio_status == "active"
+                and bool(run.audio_path)
+                and os.path.exists(run.audio_path)
+            )
+            recovery_msg = (
+                INTERRUPTED_RECOVERY_MESSAGE
+                if (has_saved_transcript or has_active_audio)
+                else INTERRUPTED_RERECORD_MESSAGE
+            )
+            updated_rows = (
+                db.query(PresentationRun)
+                .filter(
+                    PresentationRun.id == run.id,
+                    PresentationRun.processing_status.in_(
+                        INTERRUPTED_PRESENTATION_STATUSES
+                    ),
+                )
+                .update(
+                    {
+                        PresentationRun.processing_status: "failed",
+                        PresentationRun.error_message: recovery_msg,
+                        # Preserve original updated_at so restart never extends retention clock
+                        PresentationRun.updated_at: run.updated_at,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if updated_rows == 1:
+                recovered_session_ids.append(run.session_id)
+
+        failed_jobs = 0
+        if recovered_session_ids:
+            failed_jobs = int(
+                db.query(ProcessingJob)
+                .filter(
+                    ProcessingJob.session_id.in_(recovered_session_ids),
+                    ProcessingJob.answer_id.is_(None),
+                    ProcessingJob.job_type.in_(PRESENTATION_JOB_TYPES),
+                    ProcessingJob.status.in_(INCOMPLETE_JOB_STATUSES),
+                )
+                .update(
+                    {
+                        ProcessingJob.status: "failed",
+                        ProcessingJob.error_code: "worker_interrupted",
+                        ProcessingJob.updated_at: datetime.utcnow(),
+                    },
+                    synchronize_session=False,
+                )
+            )
+
+        db.commit()
+        logger.info(
+            "Mode B startup recovery: recovered %d interrupted run(s) and marked %d incomplete job(s) failed.",
+            len(recovered_session_ids),
+            failed_jobs,
+        )
+        return {
+            "recovered_runs": len(recovered_session_ids),
+            "failed_jobs": failed_jobs,
+        }
+    except Exception as exc:
+        db.rollback()
+        logger.error("Mode B startup recovery failed: %s", exc, exc_info=True)
+        raise
+    finally:
+        if is_internal_session:
+            db.close()
+
 
 class PresentationProcessingPipeline:
     """Sequential background worker for Mode B continuous slide presentation runs."""

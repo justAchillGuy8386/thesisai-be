@@ -1,17 +1,33 @@
 import os
 import logging
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.db.session import SessionLocal
 from app.models.answer import Answer
 from app.models.presentation_run import PresentationRun
 
 logger = logging.getLogger(__name__)
 
 _ACTIVE_PROCESSING_STATUSES = ("queued", "transcribing", "evaluating")
+
+
+def _safe_unlink_audio_file(audio_path: Optional[str]) -> None:
+    """Unlink a local audio file safely and remove its parent folder if empty."""
+    if not audio_path or not os.path.exists(audio_path):
+        return
+    file_path = Path(audio_path)
+    file_path.unlink(missing_ok=True)
+    parent_dir = file_path.parent
+    if parent_dir.exists() and not any(parent_dir.iterdir()):
+        try:
+            parent_dir.rmdir()
+        except OSError:
+            pass
 
 
 class AudioPrivacyService:
@@ -22,19 +38,34 @@ class AudioPrivacyService:
     - Bảo toàn 100% nội dung transcript văn bản và kết quả đánh giá LLM để sinh viên tra cứu vĩnh viễn.
     """
 
+    def __init__(self) -> None:
+        # Serialize periodic sweeps and manual admin purges to avoid concurrent overlap.
+        self._purge_lock = threading.Lock()
+
     def purge_expired_audio_recordings(
         self,
         db: Session,
         retention_hours: Optional[int] = None,
     ) -> int:
         """
-        Quét và xóa triệt để các tệp ghi âm đã hết hạn trên máy chủ cục bộ.
+        Quét và xóa triệt để các tệp ghi âm đã hết hạn trên máy chủ cục bộ (Mode A & Mode B).
+        Trước khi xóa từng tệp vật lý, xác nhận lại điều kiện DB (đúng đường dẫn đã chọn,
+        còn quá hạn và không ở trạng thái đang xử lý) bằng lệnh UPDATE có điều kiện để tránh
+        xóa nhầm bản vừa thu lại trong lúc quét.
         """
+        with self._purge_lock:
+            return self._purge_expired_locked(db=db, retention_hours=retention_hours)
+
+    def _purge_expired_locked(
+        self,
+        db: Session,
+        retention_hours: Optional[int] = None,
+    ) -> int:
         hours = retention_hours if retention_hours is not None else settings.AUDIO_RETENTION_HOURS
         cutoff_time = datetime.utcnow() - timedelta(hours=hours)
 
-        expired_answers = (
-            db.query(Answer)
+        answer_candidates = (
+            db.query(Answer.id, Answer.audio_path)
             .filter(
                 Answer.audio_status == "active",
                 Answer.audio_path.isnot(None),
@@ -45,30 +76,45 @@ class AudioPrivacyService:
         )
 
         purged_answers = 0
-        for ans in expired_answers:
+        for ans_id, candidate_path in answer_candidates:
             try:
-                if ans.audio_path and os.path.exists(ans.audio_path):
-                    file_path = Path(ans.audio_path)
-                    file_path.unlink(missing_ok=True)
-                    # Cleanup parent folder if empty
-                    parent_dir = file_path.parent
-                    if parent_dir.exists() and not any(parent_dir.iterdir()):
-                        parent_dir.rmdir()
-
-                ans.audio_path = None
-                ans.audio_status = "purged"
-                ans.audio_purged_at = datetime.utcnow()
+                claimed = (
+                    db.query(Answer)
+                    .filter(
+                        Answer.id == ans_id,
+                        Answer.audio_status == "active",
+                        Answer.audio_path == candidate_path,
+                        Answer.created_at <= cutoff_time,
+                        Answer.processing_status.notin_(_ACTIVE_PROCESSING_STATUSES),
+                    )
+                    .update(
+                        {
+                            Answer.audio_path: None,
+                            Answer.audio_status: "purged",
+                            Answer.audio_purged_at: datetime.utcnow(),
+                        },
+                        synchronize_session=False,
+                    )
+                )
+                if claimed != 1:
+                    db.rollback()
+                    continue
+                db.commit()
+                _safe_unlink_audio_file(candidate_path)
                 purged_answers += 1
             except Exception as e:
-                logger.error(f"Lỗi khi tiêu hủy file âm thanh của Answer #{ans.id}: {e}")
-
-        if purged_answers > 0:
-            db.commit()
+                db.rollback()
+                logger.error(f"Lỗi khi tiêu hủy file âm thanh của Answer #{ans_id}: {e}")
 
         # Mode B (PresentationRun): check updated_at so re-recordings in older sessions
         # keep their full retention window, and never purge runs actively being processed.
-        expired_runs = (
-            db.query(PresentationRun)
+        run_candidates = (
+            db.query(
+                PresentationRun.id,
+                PresentationRun.session_id,
+                PresentationRun.audio_path,
+                PresentationRun.updated_at,
+            )
             .filter(
                 PresentationRun.audio_status == "active",
                 PresentationRun.audio_path.isnot(None),
@@ -79,9 +125,38 @@ class AudioPrivacyService:
         )
 
         purged_runs = 0
-        for run in expired_runs:
-            did_purge, _ = self.purge_presentation_run_audio(db, run)
-            purged_runs += did_purge
+        for run_id, session_id, candidate_path, original_updated_at in run_candidates:
+            try:
+                claimed = (
+                    db.query(PresentationRun)
+                    .filter(
+                        PresentationRun.id == run_id,
+                        PresentationRun.audio_status == "active",
+                        PresentationRun.audio_path == candidate_path,
+                        PresentationRun.updated_at <= cutoff_time,
+                        PresentationRun.processing_status.notin_(_ACTIVE_PROCESSING_STATUSES),
+                    )
+                    .update(
+                        {
+                            PresentationRun.audio_path: None,
+                            PresentationRun.audio_status: "purged",
+                            PresentationRun.updated_at: original_updated_at,
+                        },
+                        synchronize_session=False,
+                    )
+                )
+                if claimed != 1:
+                    db.rollback()
+                    continue
+                db.commit()
+                _safe_unlink_audio_file(candidate_path)
+                purged_runs += 1
+                logger.info(
+                    f"Privacy-by-Design: Đã tiêu hủy tệp ghi âm thuyết trình Mode B hết hạn của phiên #{session_id}."
+                )
+            except Exception as e:
+                db.rollback()
+                logger.error(f"Lỗi khi tiêu hủy file âm thanh Mode B của PresentationRun #{run_id}: {e}")
 
         purged_count = purged_answers + purged_runs
         if purged_count > 0:
@@ -197,4 +272,23 @@ class AudioPrivacyService:
 
 
 audio_privacy_service = AudioPrivacyService()
+
+
+def run_scheduled_audio_purge_once(retention_hours: Optional[int] = None) -> int:
+    """
+    Execute a single expired-audio cleanup sweep with its own DB session.
+    Designed to run inside `asyncio.to_thread` from FastAPI lifespan.
+    """
+    db = SessionLocal()
+    try:
+        return audio_privacy_service.purge_expired_audio_recordings(
+            db=db,
+            retention_hours=retention_hours,
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.error("Periodic expired-audio purge failed: %s", exc, exc_info=True)
+        raise
+    finally:
+        db.close()
 
