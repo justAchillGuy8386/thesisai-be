@@ -1,4 +1,4 @@
-﻿__pycache__
+__pycache__
 *.pyc
 *.pyo
 *.pyd
@@ -12,5 +12,7 @@ venv/
 .idea
 .vscode
 storage/uploads/
+storage/audio_recordings/
+storage/slides/
 storage/temp/
 *.log

@@ -1,14 +1,18 @@
-﻿FROM python:3.11-slim
+FROM python:3.11-slim
 
 # Prevent Python from writing .pyc and buffer stdout/stderr
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# Install system dependencies (curl for healthcheck, build tools, ffmpeg for audio processing)
+# Install system dependencies (curl for healthcheck, build tools, ffmpeg for audio processing,
+# LibreOffice Impress + fonts for headless PPTX -> PDF slide rendering in Mode B)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     build-essential \
     ffmpeg \
+    libreoffice-impress \
+    fonts-liberation \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
