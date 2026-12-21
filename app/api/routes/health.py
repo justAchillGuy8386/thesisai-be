@@ -1,18 +1,44 @@
 ﻿import json
+import logging
 import time
 import urllib.request
 import urllib.error
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from app.api.deps import require_admin
 from app.core.config import settings
 from app.db.session import engine
+from app.models.user import User
 from app.storage import storage_provider
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/health", tags=["Health"])
 
 
-@router.get("")
+def _ollama_reachable() -> bool:
+    try:
+        with urllib.request.urlopen(f"{settings.OLLAMA_BASE_URL}/api/version", timeout=2) as resp:
+            return resp.status == 200
+    except OSError:
+        return False
+
+
+@router.get("", summary="Trạng thái hoạt động (công khai)")
 def health_check():
+    """Only says whether the service works. Paths, models and versions are for admins."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as e:
+        logger.error("Health check: the database is not reachable: %s", e)
+        return JSONResponse(status_code=503, content={"status": "unavailable"})
+    return {"status": "ok", "ai": "ok" if _ollama_reachable() else "unavailable"}
+
+
+@router.get("/details", summary="Chi tiết database, Ollama và ổ đĩa (chỉ Admin)")
+def health_details(_admin: User = Depends(require_admin)):
     start_time = time.time()
 
     # 1. Check PostgreSQL Database connection

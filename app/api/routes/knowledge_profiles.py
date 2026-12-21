@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import logging
 from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, status
 from sqlalchemy.orm import Session
@@ -6,11 +7,14 @@ from app.db.session import get_db, SessionLocal
 from app.models.user import User
 from app.api.deps import get_current_user
 from app.schemas.knowledge_profile import KnowledgeProfileResponse, GenerateProfileRequest
+from app.services.background_worker import background_worker
 from app.services.knowledge_profile_service import knowledge_profile_service
 from app.repositories.project_repo import project_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 
 logger = logging.getLogger(__name__)
+
+GENERATING_TIME_LIMIT = timedelta(minutes=30)
 
 router = APIRouter(prefix="/projects/{project_id}/knowledge-profile", tags=["knowledge-profile"])
 
@@ -24,6 +28,11 @@ def run_generate_profile_background(project_id: int):
         knowledge_profile_service.generate_profile(db=db, project_id=project_id)
     except Exception as e:
         logger.error(f"Background profile generation failed for project {project_id}: {e}", exc_info=True)
+        db.rollback()
+        # Whatever went wrong, the row must not stay in "generating".
+        profile = knowledge_profile_repo.get_by_project_id(db, project_id)
+        if profile is not None and profile.status == "generating":
+            knowledge_profile_repo.update_status(db, profile, status="failed")
     finally:
         db.close()
 
@@ -62,22 +71,19 @@ def generate_knowledge_profile(
             detail="Bạn không có quyền thực hiện trên đề tài này.",
         )
 
-    # Check if existing profile is already ready and force_regenerate is False
+    # A run in progress is returned as is, unless it is too old to still be alive.
     existing = knowledge_profile_service.get_project_profile(db, project_id)
-    if existing and existing.status == "generating":
+    if (
+        existing
+        and existing.status == "generating"
+        and datetime.utcnow() - existing.updated_at < GENERATING_TIME_LIMIT
+    ):
         return existing
 
-    # Mark as generating
-    profile = knowledge_profile_repo.create_or_update(
-        db=db,
-        project_id=project_id,
-        profile_json={},
-        source_document_ids=[],
-        status="generating",
+    profile = knowledge_profile_repo.mark_generating(db, project_id)
+    background_tasks.add_task(
+        background_worker.submit, run_generate_profile_background, project_id
     )
-
-    # Dispatch to background task
-    background_tasks.add_task(run_generate_profile_background, project_id)
 
     return KnowledgeProfileResponse(
         id=profile.id,

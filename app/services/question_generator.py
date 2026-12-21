@@ -5,7 +5,7 @@ Core design:
 1. Filter boilerplate chunks and select 12 distinct, substantive passages spread evenly
    across the entire thesis (1 passage -> 1 question eliminates duplicates at the source).
 2. Generate questions in 2 clean Ollama Structured-Output batches of 6 (num_ctx=8192),
-   with at most 1 targeted top-up batch if verification drops a few items.
+   with a few targeted top-up batches if verification drops some items.
 3. Run 4 high-signal checks only: display hygiene, minimal difficulty contradiction guard,
    single-batch bge-m3 grounding, and reasonable semantic deduplication.
 4. Accept any complete 12-question set where every difficulty tier has >= 2 questions
@@ -40,7 +40,7 @@ from app.schemas.question import (
     GeneratedQuestionSet,
     QuestionDifficulty,
 )
-from app.services.embedding_service import embedding_service
+from app.services.embedding_service import EmbeddingUnavailableError, embedding_service
 from app.services.question_policy import (
     POLICY_VERSION,
     STRICT_12,
@@ -131,10 +131,20 @@ _LEADING_SOURCE_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _RECALL_ONLY_RE = re.compile(
-    r"(là\s+gì\??$|gồm\s+những\s+(thành\s+phần|phần|bước|module)\s+nào"
+    r"(là\s+gì\??$|gồm\s+(những\s+)?gì\??$|là\s+những\s+gì\??$"
+    r"|gồm\s+(những|các)\s+[\w\s]{1,30}\s+nào"
     r"|hãy\s+(liệt\s+kê|kể\s+tên|nêu\s+tên)|mục\s+tiêu\s+chính\s+của\s+đề\s+tài\s+là\s+gì)",
     re.IGNORECASE,
 )
+# A council asks the student about the thesis: not about students in general, and not the reverse.
+_WRONG_ROLE_RE = re.compile(
+    r"(sinh\s+viên\s+(cần|phải|nên)\s+(nắm|hiểu|học|biết)"
+    r"|(kính\s+)?thưa\s+(hội\s+đồng|thầy|cô|quý)"
+    r"|(thầy|cô|hội\s+đồng)\s+(hãy|có\s+thể)\s+(cho\s+em|giải\s+thích|trình\s+bày))",
+    re.IGNORECASE,
+)
+# Names such as table or column identifiers, which must be the ones in the source passage
+_IDENTIFIER_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b")
 _ANALYTICAL_CUE_RE = re.compile(
     r"(vì\s+sao|tại\s+sao|đánh\s+đổi|trade[\s\-]?off|hạn\s+chế|rủi\s+ro|lỗ\s+hổng"
     r"|so\s+sánh|tối\s+ưu|mở\s+rộng|cải\s+tiến|nếu\s+|xử\s+lý\s+khi|biện\s+luận|tải\s+tăng)",
@@ -167,6 +177,7 @@ def is_transient_ollama_error(exc: Exception) -> bool:
     return isinstance(
         exc,
         (
+            EmbeddingUnavailableError,
             httpx.TimeoutException,
             httpx.NetworkError,
             httpx.RemoteProtocolError,
@@ -258,6 +269,10 @@ class QuestionGeneratorService:
     MIN_SUBSTANTIVE_CHARS: int = 100
     MIN_SHORT_TECH_CHARS: int = 30
     NUM_CTX: int = 8192
+    MAX_TOPUP_CALLS: int = 2
+    # Easy questions: share of the words of the expected answer that must appear in the passage
+    MIN_OUTLINE_SUPPORT: float = 0.35
+    DUPLICATE_SIMILARITY: float = 0.82
     PRESERVED_TTL_SECONDS: float = 900.0
 
     DEFAULT_TIER_QUOTAS: Dict[int, Dict[QuestionDifficulty, int]] = {
@@ -403,8 +418,16 @@ class QuestionGeneratorService:
         used_chunk_ids: Set[int] = set(draft.used_chunk_ids) if draft else set()
 
         # Precompute normalized chunk vectors (reusing stored pgvector embeddings)
-        chunk_vectors = self._build_chunk_vectors(active_chunks)
-        pool_q_vectors = self._embed_existing_questions([item for item, _ in pool])
+        try:
+            chunk_vectors = self._build_chunk_vectors(active_chunks)
+            pool_q_vectors = self._embed_existing_questions([item for item, _ in pool])
+        except EmbeddingUnavailableError as exc:
+            raise self._build_failure_error(
+                generation_id=generation_id,
+                target_count=clamped_target,
+                pool=pool,
+                transient_error=exc,
+            ) from exc
 
         # Select distinct unused passages spread evenly across the thesis + backup pool
         initial_missing = sum(self._compute_deficit(pool, clamped_target).values())
@@ -463,6 +486,13 @@ class QuestionGeneratorService:
                     tier_plan=tier_plan,
                     existing_questions=[q.question_text for q, _ in pool],
                 )
+                self._verify_and_merge(
+                    raw_items=raw_items,
+                    slots=batch_slots,
+                    chunk_vectors=chunk_vectors,
+                    pool=pool,
+                    pool_q_vectors=pool_q_vectors,
+                )
             except Exception as exc:
                 if is_transient_ollama_error(exc):
                     transient_error = exc
@@ -474,53 +504,49 @@ class QuestionGeneratorService:
                 used_chunk_ids.add(slot.chunk.id)
                 chunk_use_counts[slot.chunk.id] += 1
 
-            self._verify_and_merge(
-                raw_items=raw_items,
-                slots=batch_slots,
-                chunk_vectors=chunk_vectors,
-                pool=pool,
-                pool_q_vectors=pool_q_vectors,
-            )
-
-        # At most 1 targeted top-up call if still short and Ollama is healthy
-        if transient_error is None and not self._is_complete(pool, clamped_target):
+        # A few targeted top-up calls if still short and Ollama is healthy
+        for _ in range(self.MAX_TOPUP_CALLS):
+            if transient_error is not None or self._is_complete(pool, clamped_target):
+                break
             missing = self._compute_deficit(pool, clamped_target)
             needed_total = sum(missing.values())
-            if needed_total > 0:
-                request_n = min(self.BATCH_SIZE, needed_total + 1)
-                topup_slots = self._take_backup_slots(
-                    backup_slots=backup_slots,
-                    start_idx=cursor_backup,
-                    count=request_n,
-                    fallback_chunks=active_chunks,
-                    used_chunk_ids=used_chunk_ids,
-                    chunk_use_counts=chunk_use_counts,
+            if needed_total <= 0:
+                break
+            request_n = min(self.BATCH_SIZE, needed_total + 1)
+            topup_slots = self._take_backup_slots(
+                backup_slots=backup_slots,
+                start_idx=cursor_backup,
+                count=request_n,
+                fallback_chunks=active_chunks,
+                used_chunk_ids=used_chunk_ids,
+                chunk_use_counts=chunk_use_counts,
+            )
+            if not topup_slots:
+                break
+            cursor_backup += request_n
+            try:
+                raw_items = self._call_ollama_generate_questions(
+                    project=project,
+                    profile_data=profile_data,
+                    slots=topup_slots,
+                    tier_plan=self._pad_tier_plan(missing, len(topup_slots)),
+                    existing_questions=[q.question_text for q, _ in pool],
                 )
-                topup_plan = self._pad_tier_plan(missing, len(topup_slots))
-                if topup_slots:
-                    try:
-                        raw_items = self._call_ollama_generate_questions(
-                            project=project,
-                            profile_data=profile_data,
-                            slots=topup_slots,
-                            tier_plan=topup_plan,
-                            existing_questions=[q.question_text for q, _ in pool],
-                        )
-                        for slot in topup_slots:
-                            used_chunk_ids.add(slot.chunk.id)
-                            chunk_use_counts[slot.chunk.id] += 1
-                        self._verify_and_merge(
-                            raw_items=raw_items,
-                            slots=topup_slots,
-                            chunk_vectors=chunk_vectors,
-                            pool=pool,
-                            pool_q_vectors=pool_q_vectors,
-                        )
-                    except Exception as exc:
-                        if is_transient_ollama_error(exc):
-                            transient_error = exc
-                        else:
-                            logger.warning("[%s] Top-up failed: %s", generation_id, exc)
+                for slot in topup_slots:
+                    used_chunk_ids.add(slot.chunk.id)
+                    chunk_use_counts[slot.chunk.id] += 1
+                self._verify_and_merge(
+                    raw_items=raw_items,
+                    slots=topup_slots,
+                    chunk_vectors=chunk_vectors,
+                    pool=pool,
+                    pool_q_vectors=pool_q_vectors,
+                )
+            except Exception as exc:
+                if is_transient_ollama_error(exc):
+                    transient_error = exc
+                else:
+                    logger.warning("[%s] Top-up failed: %s", generation_id, exc)
 
         # Final assembly or truthful error with preserved draft
         final_items = self._select_final_questions(pool, clamped_target)
@@ -919,6 +945,7 @@ class QuestionGeneratorService:
         project: ThesisProject,
         slots: List[_SourceSlot],
         tier_plan: Dict[QuestionDifficulty, int],
+        existing_questions: Sequence[str] = (),
     ) -> Tuple[str, str]:
         total = len(slots)
         plan_parts = [
@@ -952,7 +979,10 @@ class QuestionGeneratorService:
             "   - easy: Hỏi về mục tiêu, phạm vi, thành phần chính, quy trình hoặc kết quả có nêu trong đoạn.\n"
             "   - medium: Hỏi giải thích cơ chế hoạt động, cách triển khai hoặc lý do thiết kế kỹ thuật.\n"
             "   - hard: Hỏi phản biện sâu về đánh đổi (trade-off), hạn chế, rủi ro, tình huống lỗi hoặc hướng mở rộng/cải tiến.\n"
-            "4. Mỗi câu kèm 2-3 gạch đầu dòng ngắn trong expected_answer_outline bám sát nội dung đoạn nguồn."
+            "4. Mỗi câu kèm 2-3 gạch đầu dòng ngắn trong expected_answer_outline bám sát nội dung đoạn nguồn.\n"
+            "5. Câu hỏi và đáp án phải nói về CÙNG đối tượng có trong đoạn nguồn. Nếu nhắc tên bảng, cột, hàm hay module thì chép đúng tên xuất hiện trong đoạn đó.\n"
+            "6. Câu hard không được chỉ yêu cầu nhớ lại hay liệt kê ('là gì', 'gồm những gì').\n"
+            "7. Người hỏi là giảng viên, người trả lời là sinh viên làm đồ án. Không hỏi về sinh viên nói chung. Mỗi câu hỏi một ý khác nhau."
         )
 
         user_prompt = (
@@ -961,6 +991,9 @@ class QuestionGeneratorService:
             f"phân bổ độ khó: {plan_text}.\n\n"
             f"CÁC ĐOẠN TÀI LIỆU NGUỒN:\n{sources_block}"
         )
+        if existing_questions:
+            asked = "\n".join(f"- {q[:160]}" for q in existing_questions)
+            user_prompt += f"\n\nCÁC CÂU ĐÃ CÓ (không hỏi lại các ý này):\n{asked}"
         return system_prompt, user_prompt
 
     def _call_ollama_generate_questions(
@@ -976,9 +1009,11 @@ class QuestionGeneratorService:
             project=project,
             slots=slots,
             tier_plan=tier_plan,
+            existing_questions=existing_questions,
         )
 
         payload = {
+            "keep_alive": settings.OLLAMA_KEEP_ALIVE,
             "model": self.model,
             "stream": False,
             "format": LLMQuestionBatchSchema.model_json_schema(),
@@ -1100,7 +1135,8 @@ class QuestionGeneratorService:
             overlap_tokens = self._content_token_overlap(q_and_outline, primary_chunk.text or "")
 
             # If LLM mistagged source_ref (e.g. off-by-one S2 vs S3), re-anchor to the actual matching batch chunk
-            if primary_sim < 0.30 and overlap_tokens < 2:
+            min_similarity = settings.RAG_MIN_SIMILARITY
+            if primary_sim < min_similarity and overlap_tokens < 4:
                 for cand_slot in slots:
                     cid = cand_slot.chunk.id
                     if cid == primary_chunk.id:
@@ -1113,8 +1149,13 @@ class QuestionGeneratorService:
                         primary_sim = c_sim
                         overlap_tokens = c_ov
 
-            # Drop only blatantly off-topic hallucinations
-            if primary_sim < 0.22 and overlap_tokens < 2:
+            # Drop questions that are not about the passage
+            if primary_sim < min_similarity and overlap_tokens < 4:
+                continue
+            if not self._is_answer_supported(
+                q_text, outline_str, primary_chunk.text or "", difficulty
+            ):
+                logger.info("Dropped a question whose answer is not in its source: %s", q_text[:120])
                 continue
 
             # Attach primary chunk + at most 1 strongly related chunk from this batch
@@ -1151,6 +1192,31 @@ class QuestionGeneratorService:
             quality_score = primary_sim + (0.05 if outline_str.count("\n") >= 2 else 0.0)
             pool.append((item, quality_score))
             pool_q_vectors.append(q_vec)
+
+    @classmethod
+    def _is_answer_supported(
+        cls,
+        question_text: str,
+        outline: str,
+        source: str,
+        difficulty: QuestionDifficulty,
+    ) -> bool:
+        """
+        Check the expected answer against the cited passage. Names of tables, columns or functions
+        must be the ones in the passage. An easy question asks for facts stated there, so its
+        answer must also share the vocabulary; medium and hard answers reason beyond the passage.
+        """
+        source_lower = source.casefold()
+        names = {n.casefold() for n in _IDENTIFIER_RE.findall(f"{question_text} {outline}")}
+        if any(name not in source_lower for name in names):
+            return False
+        if difficulty != QuestionDifficulty.EASY:
+            return True
+        answer_tokens = cls._content_tokens(outline)
+        if not answer_tokens:
+            return False
+        shared = len(answer_tokens & cls._content_tokens(source))
+        return shared / len(answer_tokens) >= cls.MIN_OUTLINE_SUPPORT
 
     @staticmethod
     def _strip_source_ref_prefix(text: str) -> str:
@@ -1201,6 +1267,8 @@ class QuestionGeneratorService:
         if _CJK_RE.search(combined):
             return False
         if _INTERNAL_LEAK_RE.search(combined):
+            return False
+        if _WRONG_ROLE_RE.search(question_text):
             return False
         return True
 
@@ -1262,7 +1330,7 @@ class QuestionGeneratorService:
             norm_old = re.sub(r"\W+", " ", existing_item.question_text.casefold()).strip()
             if norm_new == norm_old:
                 return True
-            if existing_vec and QuestionGeneratorService._cosine(q_vec, existing_vec) >= 0.86:
+            if existing_vec and QuestionGeneratorService._cosine(q_vec, existing_vec) >= QuestionGeneratorService.DUPLICATE_SIMILARITY:
                 return True
             old_tokens = QuestionGeneratorService._content_tokens(existing_item.question_text)
             if new_tokens and old_tokens:

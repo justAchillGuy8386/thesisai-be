@@ -1,3 +1,4 @@
+from datetime import datetime
 import logging
 from typing import Optional, List, Dict, Any
 from sqlalchemy import select
@@ -39,15 +40,16 @@ class KnowledgeProfileRepository:
         profile_json: Dict[str, Any],
         source_document_ids: List[int],
         status: str = "ready",
-        version: int = 1,
+        version: Optional[int] = None,
     ) -> ProjectKnowledgeProfile:
-        """Create a new profile or update existing one for the project."""
+        """Create the project's profile or update it. The version is kept unless one is given."""
         existing = self.get_by_project_id(db, project_id)
         if existing:
             existing.profile_json = profile_json
             existing.source_document_ids = source_document_ids
             existing.status = status
-            existing.version = version
+            if version is not None:
+                existing.version = version
             db.commit()
             db.refresh(existing)
             return existing
@@ -57,12 +59,23 @@ class KnowledgeProfileRepository:
             profile_json=profile_json,
             source_document_ids=source_document_ids,
             status=status,
-            version=version,
+            version=version or 1,
         )
         db.add(new_profile)
         db.commit()
         db.refresh(new_profile)
         return new_profile
+
+    def mark_generating(self, db: Session, project_id: int) -> ProjectKnowledgeProfile:
+        """Set the status only: the previous content stays stored until a new one replaces it."""
+        existing = self.get_by_project_id(db, project_id)
+        if existing is None:
+            return self.create_or_update(
+                db, project_id, profile_json={}, source_document_ids=[], status="generating"
+            )
+        # Set explicitly: re-marking an already "generating" row must still restart its clock.
+        existing.updated_at = datetime.utcnow()
+        return self.update_status(db, existing, status="generating")
 
     def update_status(
         self,

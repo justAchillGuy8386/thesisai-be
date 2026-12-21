@@ -10,6 +10,7 @@ from app.models.evaluation import AnswerEvaluation
 from app.models.slide_event import PresentationSlideEvent
 from app.models.presentation_run import PresentationRun
 from app.models.job import ProcessingJob
+from app.models.question_generation_job import QuestionGenerationJob
 
 __all__ = [
     "User",
@@ -24,4 +25,5 @@ __all__ = [
     "PresentationSlideEvent",
     "PresentationRun",
     "ProcessingJob",
+    "QuestionGenerationJob",
 ]

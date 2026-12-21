@@ -5,6 +5,8 @@ from app.db.session import get_db
 from app.models.user import User
 from app.api.deps import get_current_user
 from app.schemas.rag import RagQueryRequest, RagQueryResponse
+from app.services.ai_worker_lock import AIBusyError, INTERACTIVE_WAIT_SECONDS, ai_slot
+from app.services.embedding_service import EmbeddingUnavailableError
 from app.services.rag_retriever import rag_retriever
 from app.repositories.project_repo import project_repo
 
@@ -43,12 +45,15 @@ def query_rag_evidence(
             detail="Bạn không có quyền truy vấn tài liệu của đề tài này.",
         )
 
-    result = rag_retriever.answer_query_with_citations(
-        db=db,
-        project_id=project_id,
-        query=request.query,
-        top_k=request.top_k,
-        min_similarity=request.min_similarity,
-    )
-    return result
+    try:
+        with ai_slot(timeout=INTERACTIVE_WAIT_SECONDS):
+            return rag_retriever.answer_query_with_citations(
+                db=db,
+                project_id=project_id,
+                query=request.query,
+                top_k=request.top_k,
+                min_similarity=request.min_similarity,
+            )
+    except (AIBusyError, EmbeddingUnavailableError) as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
 

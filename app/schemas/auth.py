@@ -1,6 +1,6 @@
 ﻿from datetime import datetime
 from typing import Literal
-from pydantic import BaseModel, EmailStr, Field, ConfigDict
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
 
 
 class UserResponse(BaseModel):
@@ -19,10 +19,18 @@ class UserRegisterRequest(BaseModel):
     """Payload for user registration."""
     name: str = Field(..., min_length=2, max_length=100, description="Họ và tên người dùng")
     email: EmailStr = Field(..., description="Địa chỉ email hợp lệ")
-    password: str = Field(..., min_length=6, max_length=100, description="Mật khẩu tối thiểu 6 ký tự")
+    password: str = Field(..., min_length=8, max_length=72, description="Mật khẩu từ 8 ký tự")
     role: Literal["student", "lecturer"] = Field(
         default="student", description="Vai trò: student (mặc định) hoặc lecturer"
     )
+
+    @field_validator("password")
+    @classmethod
+    def fit_bcrypt_limit(cls, v: str) -> str:
+        # bcrypt only accepts 72 bytes, and an accented Vietnamese letter takes up to 3.
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Mật khẩu quá dài. Vui lòng dùng tối đa 72 ký tự không dấu.")
+        return v
 
 
 class UserLoginRequest(BaseModel):

@@ -1,9 +1,9 @@
-import json
 import logging
 import re
 import time
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Optional, Set
 import httpx
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -15,19 +15,39 @@ from app.repositories.question_repo import question_repo
 from app.repositories.session_repo import session_repo
 from app.repositories.project_repo import project_repo
 from app.repositories.chunk_repo import chunk_repo
+from app.services.embedding_service import EmbeddingUnavailableError
+from app.services.rag_retriever import rag_retriever
 from app.repositories.evaluation_repo import evaluation_repo
+from app.services.answer_rubric import (
+    FINDINGS_JSON_SCHEMA,
+    RUBRIC_VERSION,
+    RubricFindings,
+    build_system_prompt,
+    build_user_prompt,
+    score_findings,
+    split_outline,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class EvaluationUnavailableError(RuntimeError):
+    """The LLM could not grade this answer. The message is shown to the student."""
 
 
 class EvaluationService:
     """
     Dịch vụ chấm điểm và phản hồi đa chiều (Multi-dimensional Rubric Evaluation Engine):
-    - Đánh giá Nội dung học thuật (Content Score - 80% trọng số) qua mô hình LLM cục bộ (Qwen2.5:7b).
+    - Đánh giá Nội dung học thuật (Content Score - 80% trọng số) qua mô hình LLM cục bộ (settings.LLM_MODEL).
     - Đánh giá Phong thái trình bày (Delivery Score - 20% trọng số) từ các chỉ số âm thanh thực tế (WPM, quãng ngập ngừng).
     - Cung cấp nhận xét mang tính xây dựng: Điểm mạnh, Thiếu sót, Hướng khắc phục, và Câu trả lời mẫu chuẩn.
-    - Cơ chế Dự phòng quy tắc (Heuristic Fallback) đảm bảo hệ thống không bị crash nếu LLM quá tải.
+    - Khi LLM không chấm được thì báo lỗi (EvaluationUnavailableError), không bao giờ tạo điểm thay thế.
     """
+
+    NUM_CTX = 8192
+    MAX_ATTEMPTS = 2
+    # Passages retrieved by what the student said, besides those tied to the question
+    SPOKEN_EVIDENCE = 2
 
     def __init__(
         self,
@@ -73,15 +93,15 @@ class EvaluationService:
             evaluation = evaluation_repo.create_or_update(
                 db=db,
                 answer_id=answer.id,
-                overall_score=round(delivery_score * 0.2, 1),
+                overall_score=0.0,
                 content_score=0.0,
-                delivery_score=delivery_score,
+                delivery_score=None,
                 criterion_scores_json={
                     "technical_accuracy": 0.0,
                     "completeness": 0.0,
                     "reasoning_defense": 0.0,
-                    "speech_pace": delivery_rubric.get("speech_pace", 0.0),
-                    "fluency": delivery_rubric.get("fluency", 0.0),
+                    "speech_pace": None,
+                    "fluency": None,
                 },
                 feedback_json={
                     "strengths": [],
@@ -104,7 +124,16 @@ class EvaluationService:
             for cid in question.source_chunk_ids:
                 chk = chunk_repo.get_by_id(db, cid)
                 if chk and chk.text:
-                    source_chunks_text.append(f"[Trang {chk.page_number}]: {chk.text[:300]}...")
+                    source_chunks_text.append(f"[{chk.location_label}]: {chk.text[:800]}")
+
+        source_chunks_text.extend(
+            self._retrieve_spoken_evidence(
+                db,
+                project_id=project.id if project else None,
+                transcript=transcript,
+                exclude_ids=set(question.source_chunk_ids or []),
+            )
+        )
 
         # 4. Gọi LLM để đánh giá Content Score (80% trọng số)
         llm_result = self._evaluate_with_llm(
@@ -116,43 +145,47 @@ class EvaluationService:
         )
 
         # 5. Tổng hợp điểm số Rubric
-        tech_score = float(llm_result.get("technical_accuracy", 6.5))
-        comp_score = float(llm_result.get("completeness", 6.0))
-        reason_score = float(llm_result.get("reasoning_defense", 6.0))
+        tech_score = llm_result["technical_accuracy"]
+        comp_score = llm_result["completeness"]
+        reason_score = llm_result["reasoning_defense"]
 
         # Content score = 40% accuracy + 35% completeness + 25% reasoning
         content_score = round(tech_score * 0.40 + comp_score * 0.35 + reason_score * 0.25, 1)
-        content_score = max(0.0, min(10.0, content_score))
 
-        # Overall score = 80% content + 20% delivery
-        overall_score = round(content_score * 0.80 + delivery_score * 0.20, 1)
-        overall_score = max(0.0, min(10.0, overall_score))
+        # Overall score = 80% content + 20% delivery; content alone when delivery was not measured
+        if delivery_score is None:
+            overall_score = content_score
+        else:
+            overall_score = round(content_score * 0.80 + delivery_score * 0.20, 1)
 
         criterion_scores = {
             "technical_accuracy": tech_score,
             "completeness": comp_score,
             "reasoning_defense": reason_score,
-            "speech_pace": delivery_rubric.get("speech_pace", 7.5),
-            "fluency": delivery_rubric.get("fluency", 7.5),
+            "speech_pace": delivery_rubric["speech_pace"],
+            "fluency": delivery_rubric["fluency"],
         }
 
         feedback = {
-            "strengths": llm_result.get("strengths", []),
-            "weaknesses": llm_result.get("weaknesses", []),
-            "suggestions": llm_result.get("suggestions", []),
-            "model_answer": llm_result.get("model_answer", question.expected_answer_outline),
+            "strengths": llm_result["strengths"],
+            "weaknesses": llm_result["weaknesses"],
+            "suggestions": llm_result["suggestions"],
+            "model_answer": llm_result["model_answer"] or question.expected_answer_outline,
         }
 
         evidence = {
             "cited_chunk_ids": question.source_chunk_ids,
             "matched_keywords": self._extract_matching_keywords(transcript, question.expected_answer_outline),
+            "points": llm_result["points"],
+            "errors": llm_result["errors"],
         }
 
         latency = round(time.time() - start_time, 2)
         model_metadata = {
             "model": self.model,
             "evaluation_latency_seconds": latency,
-            "is_fallback": llm_result.get("is_fallback", False),
+            "is_fallback": False,
+            "rubric_version": RUBRIC_VERSION,
             "disclaimer": "Đánh giá được tạo tự động bởi AI nhằm mục đích rèn luyện phản xạ bảo vệ đồ án tốt nghiệp, không thay thế nhận xét trực tiếp của Hội đồng Chuyên môn.",
         }
 
@@ -175,15 +208,43 @@ class EvaluationService:
         )
         return evaluation
 
-    def _calculate_delivery_score(self, speech_metrics: Dict[str, Any]) -> tuple[float, Dict[str, float]]:
+    def _retrieve_spoken_evidence(
+        self,
+        db: Session,
+        project_id: Optional[int],
+        transcript: str,
+        exclude_ids: Set[int],
+    ) -> List[str]:
+        """
+        Passages of the thesis closest to what the student said, so a correct detail from another
+        part of the thesis is not mistaken for an error. Scoring continues without them.
+        """
+        if project_id is None:
+            return []
+        try:
+            found = rag_retriever.retrieve(
+                db,
+                project_id=project_id,
+                query=transcript[:1500],
+                top_k=self.SPOKEN_EVIDENCE + len(exclude_ids),
+            )
+        except EmbeddingUnavailableError as e:
+            logger.warning("Không tìm được bằng chứng theo lời sinh viên: %s", e)
+            return []
+        extra = [c for c in found if c.chunk_id not in exclude_ids][: self.SPOKEN_EVIDENCE]
+        return [f"{c.format_citation()}: {c.text[:500]}" for c in extra]
+
+    def _calculate_delivery_score(
+        self, speech_metrics: Dict[str, Any]
+    ) -> tuple[Optional[float], Dict[str, Optional[float]]]:
         """
         Tính điểm phong thái trình bày (Delivery Score) từ các chỉ số đo lường vật lý.
+        Trả về None khi không đo được, kể cả bản ghi cũ còn lưu số mặc định kèm "error".
         """
-        if not speech_metrics:
-            return 7.5, {"speech_pace": 7.5, "fluency": 7.5}
-
-        wpm = speech_metrics.get("speaking_rate_wpm", 140.0)
-        fluency_base = speech_metrics.get("fluency_score", 7.5)
+        wpm = speech_metrics.get("speaking_rate_wpm")
+        fluency_base = speech_metrics.get("fluency_score")
+        if speech_metrics.get("error") or not wpm or fluency_base is None:
+            return None, {"speech_pace": None, "fluency": None}
 
         # Đánh giá tốc độ nói (chuẩn thuyết trình bảo vệ đồ án là 120-160 WPM)
         if 120 <= wpm <= 160:
@@ -209,126 +270,59 @@ class EvaluationService:
         project_topic: str = "Khoa học & Đào tạo Đại học",
     ) -> Dict[str, Any]:
         """
-        Gửi prompt đến LLM qua Ollama để chấm điểm chuyên môn và sinh nhận xét học thuật.
-        Tự động kích hoạt Heuristic Fallback nếu LLM không phản hồi hoặc sinh lỗi.
+        Nhờ LLM đối chiếu câu trả lời với từng ý đáp án, rồi tính điểm bằng mã (answer_rubric).
+        Ném EvaluationUnavailableError nếu LLM không phản hồi hoặc trả kết quả không hợp lệ.
         """
-        system_prompt = (
-            f"Bạn là Giám khảo Phản biện của Hội đồng Chấm Đồ Án / Khóa Luận Tốt Nghiệp Đại học chuyên ngành {project_topic}. "
-            "Nhiệm vụ của bạn là đánh giá công tâm, khắt khe nhưng mang tính xây dựng đối với câu trả lời của sinh viên.\n\n"
-            "Tiêu chí đánh giá nội dung (thang điểm 0.0 - 10.0):\n"
-            "1. technical_accuracy (Độ chính xác học thuật & chuyên môn - 40% trọng số): Tính chuẩn xác của các khái niệm, cơ sở lý thuyết, phương pháp luận chuyên ngành đã trình bày.\n"
-            "2. completeness (Độ đầy đủ - 35% trọng số): Mức độ bao quát và trả lời đúng trọng tâm câu hỏi so với đáp án mong đợi.\n"
-            "3. reasoning_defense (Lập luận bảo vệ & phản biện - 25% trọng số): Phân tích ưu/nhược điểm, tính chặt chẽ logic, tự tin bảo vệ giải pháp nghiên cứu.\n\n"
-            "Định dạng phản hồi BẮT BUỘC: Bạn CHỈ ĐƯỢC XUẤT RA MỘT KHỐI JSON DUY NHẤT (không có lời mở đầu hay kết luận), tuân thủ định dạng sau:\n"
-            "{\n"
-            '  "technical_accuracy": 7.5,\n'
-            '  "completeness": 7.0,\n'
-            '  "reasoning_defense": 8.0,\n'
-            '  "strengths": ["Nêu điểm mạnh 1", "Nêu điểm mạnh 2"],\n'
-            '  "weaknesses": ["Nêu điểm còn thiếu sót hoặc nhầm lẫn 1"],\n'
-            '  "suggestions": ["Gợi ý cải thiện cụ thể khi bảo vệ trước Hội đồng 1"],\n'
-            '  "model_answer": "Đoạn văn ngắn gọn (2-4 câu) diễn đạt câu trả lời chuẩn mực mà sinh viên nên tham khảo."\n'
-            "}"
-        )
-
-        user_content = (
-            f"=== ĐỀ TÀI ĐỒ ÁN ===\n{project_title}\n"
-            f"Chuyên ngành: {project_topic}\n\n"
-            f"=== CÂU HỎI PHẢN BIỆN (Mức độ: {question.difficulty.upper()} | Chủ đề: {question.topic_competency}) ===\n"
-            f"{question.question_text}\n\n"
-            f"=== ĐỀ CƯƠNG ĐÁP ÁN MONG ĐỢI TỪ TÀI LIỆU ===\n"
-            f"{question.expected_answer_outline}\n\n"
-        )
-
-        if source_chunks:
-            user_content += f"=== TRÍCH DẪN LUẬN VĂN CĂN CỨ ===\n" + "\n".join(source_chunks) + "\n\n"
-
-        user_content += (
-            f"=== BẢN GHI LỜI NÓI CỦA SINH VIÊN (TRANSCRIPT) ===\n"
-            f"{transcript}\n\n"
-            f"Hãy đóng vai trò giám khảo, chấm điểm chi tiết và xuất JSON đánh giá."
-        )
+        points = split_outline(question.expected_answer_outline)
+        if not points:
+            raise EvaluationUnavailableError("Câu hỏi này chưa có đáp án mong đợi nên không thể chấm điểm.")
 
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
+                {"role": "system", "content": build_system_prompt(project_topic)},
+                {
+                    "role": "user",
+                    "content": build_user_prompt(
+                        project_title=project_title,
+                        question_text=question.question_text,
+                        points=points,
+                        source_chunks=source_chunks,
+                        transcript=transcript,
+                    ),
+                },
             ],
+            "format": FINDINGS_JSON_SCHEMA,
             "stream": False,
-            "options": {
-                "temperature": 0.2,
-                "num_predict": 1200,
-            },
+            "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+            "options": {"temperature": 0.1, "num_ctx": self.NUM_CTX, "num_predict": 1600},
         }
 
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                resp = client.post(f"{self.base_url}/api/chat", json=payload)
-                resp.raise_for_status()
-                res_json = resp.json()
-                raw_text = res_json.get("message", {}).get("content", "").strip()
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            try:
+                with httpx.Client(timeout=self.timeout) as client:
+                    resp = client.post(f"{self.base_url}/api/chat", json=payload)
+                    resp.raise_for_status()
+                    raw_text = resp.json()["message"]["content"]
+            except httpx.HTTPError as e:
+                logger.error("Ollama không phản hồi khi chấm điểm: %s", e)
+                raise EvaluationUnavailableError(
+                    "Mô hình AI chấm điểm không phản hồi. Bản ghi lời đã được lưu, bạn có thể thử lại sau."
+                ) from e
+            except (KeyError, TypeError, ValueError) as e:
+                logger.warning("Phản hồi Ollama không đúng cấu trúc (lần %d): %s", attempt, e)
+                continue
 
-            parsed = self._extract_json(raw_text)
-            if parsed and "technical_accuracy" in parsed:
-                parsed["is_fallback"] = False
-                return parsed
-            else:
-                logger.warning(f"LLM không trả về JSON hợp lệ: {raw_text[:200]}. Sử dụng Heuristic Fallback.")
-        except Exception as e:
-            logger.warning(f"Không thể kết nối hoặc nhận phản hồi từ Ollama ({e}). Sử dụng Heuristic Fallback.")
+            try:
+                findings = RubricFindings.model_validate_json(raw_text)
+            except ValidationError as e:
+                logger.warning("LLM trả nhận định không hợp lệ (lần %d): %s", attempt, e)
+                continue
+            return score_findings(findings, points, transcript, question.question_text)
 
-        # Fallback khi LLM gặp sự cố
-        return self._heuristic_fallback_evaluation(question, transcript)
-
-    def _heuristic_fallback_evaluation(self, question: Question, transcript: str) -> Dict[str, Any]:
-        """
-        Quy tắc chấm điểm dự phòng dựa trên phân tích từ vựng và độ tương đồng ngữ nghĩa
-        để bảo đảm hệ thống luôn hoạt động ổn định 100%.
-        """
-        words = transcript.lower().split()
-        word_count = len(words)
-
-        matched_kws = self._extract_matching_keywords(transcript, question.expected_answer_outline)
-        kw_ratio = min(1.0, len(matched_kws) / max(3, len(question.expected_answer_outline.split()) // 5))
-
-        # Ước lượng điểm
-        if word_count < 20:
-            tech = 5.0 + kw_ratio * 2.0
-            comp = 4.5 + kw_ratio * 2.0
-            reason = 4.5
-            weakness = "Câu trả lời quá vắn tắt, chưa làm rõ các luận điểm kỹ thuật then chốt."
-        elif word_count < 60:
-            tech = 6.5 + kw_ratio * 2.0
-            comp = 6.0 + kw_ratio * 2.5
-            reason = 6.0
-            weakness = "Cần mở rộng phân tích các giải pháp thay thế và lý do lựa chọn kiến trúc."
-        else:
-            tech = 7.5 + kw_ratio * 2.0
-            comp = 7.5 + kw_ratio * 2.0
-            reason = 7.0 + kw_ratio * 2.0
-            weakness = "Cần cô đọng các thuật ngữ kỹ thuật chính xác hơn để trả lời dứt khoát."
-
-        tech = min(9.5, max(4.0, tech))
-        comp = min(9.5, max(4.0, comp))
-        reason = min(9.5, max(4.0, reason))
-
-        return {
-            "technical_accuracy": round(tech, 1),
-            "completeness": round(comp, 1),
-            "reasoning_defense": round(reason, 1),
-            "strengths": [
-                "Sinh viên nắm được hướng tiếp cận chính của câu hỏi.",
-                f"Đã đề cập đến các từ khóa chuyên môn quan trọng ({', '.join(matched_kws[:3]) if matched_kws else 'thuật ngữ nền tảng'}).",
-            ],
-            "weaknesses": [weakness],
-            "suggestions": [
-                "Nên trả lời trực diện vào luận điểm trước, sau đó dẫn chứng số liệu hoặc phương pháp luận cụ thể.",
-                "Cần chuẩn bị phương án so sánh, phân tích ưu/nhược điểm với các nghiên cứu hoặc hướng tiếp cận khác.",
-            ],
-            "model_answer": question.expected_answer_outline,
-            "is_fallback": True,
-        }
+        raise EvaluationUnavailableError(
+            "Mô hình AI trả về kết quả chấm không hợp lệ. Bản ghi lời đã được lưu, bạn có thể thử lại."
+        )
 
     def _extract_matching_keywords(self, transcript: str, outline: str) -> List[str]:
         """Trích xuất các từ khóa học thuật/kỹ thuật chung giữa câu trả lời và đề cương."""
@@ -342,38 +336,6 @@ class EvaluationService:
 
         matched = [w for w in (words_tr & words_out) if w not in stopwords]
         return sorted(matched)[:8]
-
-    def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
-        """Bóc tách JSON an toàn từ nội dung sinh ra của LLM."""
-        if not text:
-            return None
-
-        cleaned = text.strip()
-        match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
-        if match:
-            candidate = match.group(1).strip()
-        else:
-            first_brace = cleaned.find("{")
-            last_brace = cleaned.rfind("}")
-            if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
-                candidate = cleaned[first_brace : last_brace + 1]
-            else:
-                candidate = cleaned
-
-        # 1. Thử parse trực tiếp
-        try:
-            return json.loads(candidate)
-        except json.JSONDecodeError:
-            pass
-
-        # 2. Xóa trailing comma trước ngoặc đóng
-        try:
-            sanitized = re.sub(r",\s*([\]}])", r"\1", candidate)
-            return json.loads(sanitized)
-        except json.JSONDecodeError:
-            pass
-
-        return None
 
 
 evaluation_service = EvaluationService()

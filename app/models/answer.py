@@ -27,6 +27,8 @@ class Answer(Base):
 
     # Privacy by Design & Audio Lifecycle: active, purged, expired
     audio_status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
+    # When the current recording was made; retention counts from here (created_at does not change on re-record)
+    audio_recorded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     audio_purged_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     error_fields: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)

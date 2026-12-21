@@ -229,7 +229,15 @@ def test_mode_b_submit_audio_events_and_purge():
             res_audio_403 = client.get(f"/api/practice/sessions/{session_obj.id}/presentation/audio", headers=headers_other)
             assert res_audio_403.status_code == 403
 
-            # 7. Privacy purge deletes Mode B audio file while preserving timing_metrics
+            # 7. A recording waiting to be processed cannot be purged
+            res_busy = client.post(f"/api/practice/sessions/{session_obj.id}/purge-all-audio", headers=headers_owner)
+            assert res_busy.status_code == 409
+            db.query(PresentationRun).filter(PresentationRun.session_id == session_obj.id).update(
+                {PresentationRun.processing_status: "completed"}
+            )
+            db.commit()
+
+            # 8. Privacy purge deletes Mode B audio file while preserving timing_metrics
             res_purge = client.post(f"/api/practice/sessions/{session_obj.id}/purge-all-audio", headers=headers_owner)
             assert res_purge.status_code == 200
             assert res_purge.json()["purged_count"] == 1

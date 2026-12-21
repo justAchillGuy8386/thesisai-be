@@ -7,10 +7,11 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Hay dat POSTGRES_PASSWORD trong file .env}
       POSTGRES_DB: ${POSTGRES_DB:-thesisai}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # Only this machine can connect; the backend does not need the port to be public.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - thesisai_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -27,11 +28,11 @@ services:
     container_name: thesisai-ollama
     restart: unless-stopped
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - thesisai_ollama_models:/root/.ollama
     environment:
-      - OLLAMA_KEEP_ALIVE=5m
+      - OLLAMA_KEEP_ALIVE=15m
       - OLLAMA_MAX_LOADED_MODELS=1
     networks:
       - thesisai-network

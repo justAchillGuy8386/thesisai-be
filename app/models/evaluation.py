@@ -35,5 +35,10 @@ class AnswerEvaluation(Base):
     # Relationships
     answer = relationship("Answer", back_populates="evaluation")
 
+    @property
+    def is_placeholder(self) -> bool:
+        """True for rows written by the removed word-count fallback; they are not real scores."""
+        return bool((self.model_metadata_json or {}).get("is_fallback"))
+
     def __repr__(self) -> str:
         return f"<AnswerEvaluation id={self.id} answer_id={self.answer_id} score={self.overall_score}>"

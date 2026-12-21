@@ -11,7 +11,10 @@ Guarantees:
    from a clean checkout regardless of file collection order.
 """
 import contextlib
+import http.server
 import os
+import threading
+import secrets
 import sys
 from typing import Callable, Generator, Iterable, Tuple
 
@@ -26,6 +29,33 @@ BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
 
+# Settings refuses to load without a private SECRET_KEY; tests use a throwaway one per run
+# (exported through os.environ so it is shared with subprocesses started by the startup-recovery tests).
+os.environ.setdefault("SECRET_KEY", secrets.token_urlsafe(48))
+# No Ollama in tests: use hash vectors, whose similarities are lower than those of bge-m3.
+os.environ["ALLOW_FAKE_EMBEDDINGS"] = "true"
+os.environ["RAG_MIN_SIMILARITY"] = "0.2"
+
+
+class _OllamaDown(http.server.BaseHTTPRequestHandler):
+    """Refuses every call at once, so tests never use (or wait for) a real Ollama."""
+
+    def _refuse(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(503)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST = _refuse
+
+    def log_message(self, *_args):
+        pass
+
+
+_ollama_down = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OllamaDown)
+threading.Thread(target=_ollama_down.serve_forever, daemon=True).start()
+os.environ["OLLAMA_BASE_URL"] = f"http://127.0.0.1:{_ollama_down.server_port}"
+
 # Register ALL ORM models on Base.metadata before any create_all() call.
 import app.models  # noqa: F401, E402
 from app import main as main_module  # noqa: E402
@@ -36,6 +66,10 @@ from app.main import app  # noqa: E402
 from app.services import answer_processing_pipeline as answer_pipeline_module  # noqa: E402
 from app.services import audio_privacy_service as audio_privacy_module  # noqa: E402
 from app.services import presentation_processing_pipeline as pres_pipeline_module  # noqa: E402
+from app.services.background_worker import background_worker  # noqa: E402
+
+# Run background jobs before the TestClient call returns, as BackgroundTasks does.
+background_worker.inline = True
 
 _SESSION_LOCAL_TARGETS = (
     db_session_module,

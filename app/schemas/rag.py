@@ -6,7 +6,12 @@ class RagQueryRequest(BaseModel):
     """Request model for scoped RAG query."""
     query: str = Field(..., min_length=2, max_length=1000, description="Nội dung câu hỏi kỹ thuật đối chiếu với đề tài")
     top_k: int = Field(default=4, ge=1, le=10, description="Số lượng đoạn trích xuất đối chiếu tối đa")
-    min_similarity: float = Field(default=0.2, ge=0.0, le=1.0, description="Ngưỡng tương đồng cosine tối thiểu")
+    min_similarity: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Ngưỡng tương đồng cosine tối thiểu (mặc định theo cấu hình RAG_MIN_SIMILARITY)",
+    )
 
 
 class RagCitation(BaseModel):
@@ -31,4 +36,8 @@ class RagQueryResponse(BaseModel):
     answer: str
     citations: List[RagCitation] = Field(default_factory=list)
     has_evidence: bool = True
+    answered_by_llm: bool = Field(
+        default=False,
+        description="False khi câu trả lời chỉ là đoạn trích hoặc thông báo, không do mô hình viết",
+    )
 

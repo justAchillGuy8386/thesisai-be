@@ -1,9 +1,11 @@
 import os
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional, Tuple
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -14,6 +16,21 @@ from app.models.presentation_run import PresentationRun
 logger = logging.getLogger(__name__)
 
 _ACTIVE_PROCESSING_STATUSES = ("queued", "transcribing", "evaluating")
+
+# Rows older than the audio_recorded_at column fall back to the creation time.
+_ANSWER_RECORDED_AT = func.coalesce(Answer.audio_recorded_at, Answer.created_at)
+
+# A recording is written to disk just before its row is saved; leave fresh files alone.
+ORPHAN_MIN_AGE_SECONDS = 3600
+
+
+class AudioInUseError(RuntimeError):
+    """The recording is waiting for or in the middle of processing and must not be deleted yet."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Bản ghi âm đang được xử lý nên chưa xoá được. Vui lòng thử lại khi xử lý xong."
+        )
 
 
 def _safe_unlink_audio_file(audio_path: Optional[str]) -> None:
@@ -69,7 +86,7 @@ class AudioPrivacyService:
             .filter(
                 Answer.audio_status == "active",
                 Answer.audio_path.isnot(None),
-                Answer.created_at <= cutoff_time,
+                _ANSWER_RECORDED_AT <= cutoff_time,
                 Answer.processing_status.notin_(_ACTIVE_PROCESSING_STATUSES),
             )
             .all()
@@ -84,7 +101,7 @@ class AudioPrivacyService:
                         Answer.id == ans_id,
                         Answer.audio_status == "active",
                         Answer.audio_path == candidate_path,
-                        Answer.created_at <= cutoff_time,
+                        _ANSWER_RECORDED_AT <= cutoff_time,
                         Answer.processing_status.notin_(_ACTIVE_PROCESSING_STATUSES),
                     )
                     .update(
@@ -167,12 +184,53 @@ class AudioPrivacyService:
 
         return purged_count
 
+    def purge_orphan_audio_files(
+        self,
+        db: Session,
+        min_age_seconds: float = ORPHAN_MIN_AGE_SECONDS,
+    ) -> int:
+        """
+        Delete recordings on disk that no Answer or PresentationRun refers to, such as files left
+        behind by re-recording. Only looks inside `audio_recordings/session_*`.
+        """
+        root = Path(settings.STORAGE_DIR) / "audio_recordings"
+        if not root.is_dir():
+            return 0
+
+        cutoff = time.time() - min_age_seconds
+        # List the files BEFORE reading the references, so a recording saved in between is kept.
+        candidates = [
+            p for p in root.glob("session_*/*") if p.is_file() and p.stat().st_mtime <= cutoff
+        ]
+        if not candidates:
+            return 0
+        # File names contain a random id, so comparing names is enough even if STORAGE_DIR moved.
+        referenced = {
+            Path(path).name
+            for model in (Answer, PresentationRun)
+            for (path,) in db.query(model.audio_path).filter(model.audio_path.isnot(None))
+        }
+        removed = 0
+        for file_path in candidates:
+            if file_path.name in referenced:
+                continue
+            try:
+                _safe_unlink_audio_file(str(file_path))
+                removed += 1
+            except OSError as e:
+                logger.error(f"Không xoá được tệp ghi âm mồ côi {file_path.name}: {e}")
+        if removed:
+            logger.info(f"Privacy-by-Design: Đã xoá {removed} tệp ghi âm không còn được tham chiếu.")
+        return removed
+
     def purge_single_answer_audio(self, db: Session, answer: Answer) -> bool:
         """
         Tiêu hủy ngay lập tức tệp âm thanh của một câu trả lời cụ thể.
         """
         if answer.audio_status == "purged":
             return True
+        if answer.processing_status in _ACTIVE_PROCESSING_STATUSES:
+            raise AudioInUseError()
 
         try:
             if answer.audio_path and os.path.exists(answer.audio_path):
@@ -206,6 +264,12 @@ class AudioPrivacyService:
         """
         purged_count = 0
         already_purged_count = 0
+
+        if any(
+            a.audio_status != "purged" and a.processing_status in _ACTIVE_PROCESSING_STATUSES
+            for a in answers
+        ):
+            raise AudioInUseError()
 
         for ans in answers:
             if ans.audio_status == "purged":
@@ -248,6 +312,8 @@ class AudioPrivacyService:
             return 0, 0
         if presentation_run.audio_status == "purged":
             return 0, 1
+        if presentation_run.processing_status in _ACTIVE_PROCESSING_STATUSES:
+            raise AudioInUseError()
 
         try:
             if presentation_run.audio_path and os.path.exists(presentation_run.audio_path):
@@ -281,10 +347,12 @@ def run_scheduled_audio_purge_once(retention_hours: Optional[int] = None) -> int
     """
     db = SessionLocal()
     try:
-        return audio_privacy_service.purge_expired_audio_recordings(
+        purged = audio_privacy_service.purge_expired_audio_recordings(
             db=db,
             retention_hours=retention_hours,
         )
+        audio_privacy_service.purge_orphan_audio_files(db)
+        return purged
     except Exception as exc:
         db.rollback()
         logger.error("Periodic expired-audio purge failed: %s", exc, exc_info=True)

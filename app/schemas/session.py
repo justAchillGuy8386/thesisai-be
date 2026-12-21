@@ -35,6 +35,25 @@ class PracticeSessionCreateRequest(BaseModel):
     )
 
 
+class QuestionGenerationRequest(BaseModel):
+    """Body of the background question generation route."""
+    target_questions: int = Field(default=12, ge=5, le=20)
+    use_general_fallback: bool = False
+
+
+class QuestionGenerationJobResponse(BaseModel):
+    """Progress of the background generation of a new Q&A session."""
+    id: int
+    project_id: int
+    status: str = Field(..., description="queued | running | succeeded | failed")
+    session_id: Optional[int] = None
+    target_questions: int
+    error: Optional[Dict[str, Any]] = None
+    created_at: UtcDatetime
+    started_at: Optional[UtcDatetime] = None
+    finished_at: Optional[UtcDatetime] = None
+
+
 class PresentationSlideItem(BaseModel):
     slide_index: int
     title: Optional[str] = None

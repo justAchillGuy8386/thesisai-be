@@ -151,7 +151,9 @@ class SessionReportService:
             feedback = {}
             model_metadata = {}
 
-            if ev is not None and st == "completed":
+            if ev is not None and ev.is_placeholder:
+                model_metadata = ev.model_metadata_json
+            elif ev is not None and st == "completed":
                 overall_val = round(float(ev.overall_score), 1)
                 content_val = round(float(ev.content_score), 1)
                 overall_scores.append(overall_val)
@@ -336,6 +338,8 @@ class SessionReportService:
                     failed_q += 1
                 elif ans.processing_status == "completed" and ans.evaluation is not None:
                     completed_q += 1
+                    if ans.evaluation.is_placeholder:
+                        continue
                     overalls.append(float(ans.evaluation.overall_score))
                     contents.append(float(ans.evaluation.content_score))
                     if ans.evaluation.delivery_score is not None:

@@ -1,7 +1,8 @@
-from typing import List, Optional, Tuple
-from sqlalchemy import select, update, delete
+from typing import Dict, List, Optional, Tuple
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, joinedload
 
+from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.schemas.document import ChunkItem
 
@@ -37,41 +38,79 @@ class ChunkRepository:
         db.commit()
         return len(chunk_objects)
 
-    def deactivate_older_chunks(
+    def publish_document_chunks(
         self,
         db: Session,
-        project_id: int,
-        active_document_id: int,
-        target_document_ids: Optional[List[int]] = None,
+        document: Document,
+        chunks: List[ChunkItem],
+        embeddings: List[List[float]],
+        embedding_model: str,
+        superseded_document_ids: List[int],
+        superseded_by_newer: bool = False,
     ) -> int:
         """
-        Anti-Stale Guard: Mark chunks of previously superseded documents as is_active = False.
-        When target_document_ids is provided, only chunks of those same-category documents
-        are deactivated (so uploading a PPTX slide deck keeps thesis report chunks active).
+        Replace the document's chunks and make it the current version, all in one transaction.
+
+        Rows whose text did not change are updated in place, because questions refer to chunks by
+        id. Until the commit the previous version keeps answering queries; if anything fails,
+        nothing changes.
         """
-        if target_document_ids is not None:
-            if not target_document_ids:
-                return 0
-            stmt = (
-                update(DocumentChunk)
-                .where(
-                    DocumentChunk.project_id == project_id,
-                    DocumentChunk.document_id.in_(target_document_ids),
-                )
-                .values(is_active=False)
-            )
-        else:
-            stmt = (
-                update(DocumentChunk)
-                .where(
-                    DocumentChunk.project_id == project_id,
-                    DocumentChunk.document_id != active_document_id,
-                )
-                .values(is_active=False)
-            )
-        result = db.execute(stmt)
+        try:
+            reusable: Dict[str, List[DocumentChunk]] = {}
+            for row in self.get_chunks_by_document(db, document.id):
+                reusable.setdefault(row.text, []).append(row)
+
+            for item, embedding in zip(chunks, embeddings, strict=True):
+                same_text = reusable.get(item.text)
+                row = same_text.pop(0) if same_text else None
+                if row is None:
+                    row = DocumentChunk(
+                        document_id=document.id, project_id=document.project_id, text=item.text
+                    )
+                    db.add(row)
+                row.chunk_index = item.chunk_index
+                row.section_title = item.section_title
+                row.page_number = item.page_number
+                row.embedding = embedding
+                row.embedding_model = embedding_model
+                row.is_active = not superseded_by_newer
+
+            for rows in reusable.values():
+                for row in rows:
+                    db.delete(row)
+
+            if superseded_by_newer:
+                document.is_archived = True
+            else:
+                document.is_archived = False
+                if superseded_document_ids:
+                    db.execute(
+                        update(DocumentChunk)
+                        .where(DocumentChunk.document_id.in_(superseded_document_ids))
+                        .values(is_active=False)
+                    )
+                    db.execute(
+                        update(Document)
+                        .where(Document.id.in_(superseded_document_ids))
+                        .values(is_archived=True)
+                    )
+            document.processing_status = "ready"
+            document.error_message = None
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return len(chunks)
+
+    def restore_document(self, db: Session, document: Document) -> None:
+        """Make a previously superseded document the current version again."""
+        document.is_archived = False
+        db.execute(
+            update(DocumentChunk)
+            .where(DocumentChunk.document_id == document.id)
+            .values(is_active=True)
+        )
         db.commit()
-        return result.rowcount
 
     def get_chunks_by_document(
         self,
@@ -98,9 +137,13 @@ class ChunkRepository:
                 DocumentChunk.project_id == project_id,
                 DocumentChunk.is_active == True,
             )
-            .order_by(DocumentChunk.chunk_index.asc())
+            .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
         )
-        return list(db.scalars(stmt).all())
+        # Documents indexed twice by earlier versions still have duplicate rows: keep one of each.
+        distinct = {}
+        for chunk in db.scalars(stmt):
+            distinct.setdefault((chunk.document_id, chunk.chunk_index, chunk.text), chunk)
+        return list(distinct.values())
 
     def search_similar_chunks(
         self,
@@ -114,33 +157,56 @@ class ChunkRepository:
         Enforces project boundary (project_id) and Anti-Stale guard (is_active = True).
         Returns list of (DocumentChunk, similarity_score).
         """
-        try:
-            distance_col = DocumentChunk.embedding.cosine_distance(query_embedding).label("distance")
-            stmt = (
-                select(DocumentChunk, distance_col)
-                .where(
-                    DocumentChunk.project_id == project_id,
-                    DocumentChunk.is_active == True,
-                    DocumentChunk.embedding.is_not(None),
-                )
-                .order_by(distance_col.asc())
-                .limit(top_k)
-            )
-            rows = db.execute(stmt).all()
-            return [(chunk, round(1.0 - float(dist), 4)) for chunk, dist in rows]
-        except Exception:
-            # Fallback for SQLite in-memory test environment without pgvector C-extensions
-            active_chunks = self.get_active_chunks_by_project(db, project_id)
-            scored: List[Tuple[DocumentChunk, float]] = []
-            for c in active_chunks:
-                if c.embedding is not None:
-                    raw_emb = list(c.embedding) if hasattr(c.embedding, "__iter__") else []
-                    if len(raw_emb) == len(query_embedding):
-                        dot_product = sum(a * b for a, b in zip(raw_emb, query_embedding))
-                        scored.append((c, round(dot_product, 4)))
+        if db.get_bind().dialect.name != "postgresql":
+            return self._search_in_memory(db, project_id, query_embedding, top_k)
 
-            scored.sort(key=lambda x: x[1], reverse=True)
-            return scored[:top_k]
+        # A failing query must surface: comparing vectors in Python instead would hide a broken
+        # pgvector installation.
+        distance_col = DocumentChunk.embedding.cosine_distance(query_embedding).label("distance")
+        stmt = (
+            select(DocumentChunk, distance_col)
+            .where(
+                DocumentChunk.project_id == project_id,
+                DocumentChunk.is_active == True,
+                DocumentChunk.embedding.is_not(None),
+            )
+            .order_by(distance_col.asc())
+            # Documents indexed twice by earlier versions still have duplicate rows.
+            .limit(top_k * 3)
+        )
+        rows = db.execute(stmt).all()
+        return self._distinct_texts(
+            [(chunk, round(1.0 - float(dist), 4)) for chunk, dist in rows], top_k
+        )
+
+    def _search_in_memory(
+        self,
+        db: Session,
+        project_id: int,
+        query_embedding: List[float],
+        top_k: int,
+    ) -> List[Tuple[DocumentChunk, float]]:
+        """Same search for the SQLite database used by the tests, which has no vector operators."""
+        scored: List[Tuple[DocumentChunk, float]] = []
+        for c in self.get_active_chunks_by_project(db, project_id):
+            if c.embedding is not None and len(c.embedding) == len(query_embedding):
+                score = sum(float(a) * b for a, b in zip(c.embedding, query_embedding))
+                scored.append((c, round(score, 4)))
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return self._distinct_texts(scored, top_k)
+
+    @staticmethod
+    def _distinct_texts(
+        scored: List[Tuple[DocumentChunk, float]],
+        top_k: int,
+    ) -> List[Tuple[DocumentChunk, float]]:
+        seen = set()
+        distinct = []
+        for chunk, score in scored:
+            if chunk.text not in seen:
+                seen.add(chunk.text)
+                distinct.append((chunk, score))
+        return distinct[:top_k]
 
     def get_by_id(self, db: Session, chunk_id: int) -> Optional[DocumentChunk]:
         """Fetch a single chunk by its primary key ID."""
@@ -164,17 +230,6 @@ class ChunkRepository:
             .where(DocumentChunk.id.in_(unique_ids))
         )
         return list(db.scalars(stmt).all())
-
-    def delete_chunks_by_document(
-        self,
-        db: Session,
-        document_id: int,
-    ) -> int:
-        """Delete all chunks of a document."""
-        stmt = delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
-        result = db.execute(stmt)
-        db.commit()
-        return result.rowcount
 
 
 chunk_repo = ChunkRepository()

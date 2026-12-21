@@ -27,14 +27,47 @@ class ChunkingService:
         units: List[str] = []
 
         for p in raw_paragraphs:
+            if " | " in p and len(p) <= self.target_chunk_size:
+                # Table block: its rows only make sense together with the header
+                units.append(p)
+                continue
             # Split paragraph into sentences
             sentences = re.split(r"(?<=[.!?。])\s+", p)
             for s in sentences:
                 s_clean = s.strip()
                 if s_clean:
-                    units.append(s_clean)
+                    units.extend(self._split_long_unit(s_clean))
 
         return units
+
+    def _split_long_unit(self, text: str) -> List[str]:
+        """Break text without sentence ends (tables, code, lists) at line breaks, then at words."""
+        if len(text) <= self.target_chunk_size:
+            return [text]
+
+        pieces: List[str] = []
+        current = ""
+        for token in re.findall(r"\S+\s*", text):
+            # A single "word" longer than a passage (URL, encoded data) is cut by length.
+            while len(token) > self.target_chunk_size:
+                if current:
+                    pieces.append(current.strip())
+                    current = ""
+                pieces.append(token[: self.target_chunk_size])
+                token = token[self.target_chunk_size :]
+            if len(current) + len(token.rstrip()) > self.target_chunk_size:
+                # Prefer the last line break if it does not leave a tiny piece behind
+                cut = current.rfind("\n")
+                if cut >= self.target_chunk_size // 2:
+                    pieces.append(current[:cut].strip())
+                    current = current[cut + 1 :]
+                else:
+                    pieces.append(current.strip())
+                    current = ""
+            current += token
+        if current.strip():
+            pieces.append(current.strip())
+        return pieces
 
     def chunk_extracted_pages(
         self,
@@ -73,6 +106,7 @@ class ChunkingService:
             units = self._split_into_sentences(text)
             current_chunk_parts: List[str] = []
             current_length = 0
+            page_chunks_start = len(all_chunks)
 
             for unit in units:
                 unit_len = len(unit)
@@ -110,7 +144,10 @@ class ChunkingService:
             # Flush final chunk of the page
             if current_chunk_parts:
                 final_text = " ".join(current_chunk_parts).strip()
-                if len(final_text) >= self.min_chunk_size:
+                if len(final_text) < self.min_chunk_size and page_chunks_start < len(all_chunks):
+                    # Too short to stand alone: keep it with the previous passage of this page
+                    all_chunks[-1].text = f"{all_chunks[-1].text} {final_text}"
+                elif len(final_text) >= self.min_chunk_size:
                     all_chunks.append(
                         ChunkItem(
                             chunk_index=global_chunk_index,

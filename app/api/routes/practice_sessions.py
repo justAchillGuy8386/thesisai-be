@@ -1,6 +1,7 @@
-from collections import Counter
 from datetime import datetime
 import json
+import logging
+import math
 import os
 from pathlib import Path
 from typing import List, Optional
@@ -13,6 +14,7 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.user import User
 from app.models.presentation_run import PresentationRun
+from app.models.question_generation_job import QuestionGenerationJob
 from app.models.slide_event import PresentationSlideEvent
 from app.api.deps import get_current_user
 from app.schemas.session import (
@@ -30,6 +32,8 @@ from app.schemas.session import (
     UpdateSessionStatusRequest,
     QuestionProgressItem,
     PracticeSessionProgressResponse,
+    QuestionGenerationJobResponse,
+    QuestionGenerationRequest,
 )
 from app.schemas.question import QuestionResponse
 from app.schemas.report import (
@@ -42,17 +46,27 @@ from app.repositories.document_repo import document_repo
 from app.repositories.chunk_repo import chunk_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.repositories.session_repo import session_repo
-from app.repositories.question_repo import question_repo
 from app.services.question_generator import (
     question_generator_service,
     QuestionGenerationError,
 )
-from app.services.question_policy import choose12, STRICT_12
+from app.services.practice_session_service import (
+    NO_INDEXED_DOCUMENT_MESSAGE,
+    create_question_session,
+    get_active_generation_job,
+    get_latest_generation_job,
+    run_generation_job,
+    start_generation_job,
+)
 from app.services.slide_render_service import slide_render_service, SlideRenderError
 from app.services.presentation_timing_service import compute_slide_timing
 from app.services.presentation_processing_pipeline import presentation_processing_pipeline
 from app.services.session_report_service import session_report_service
-from app.services.audio_privacy_service import audio_privacy_service
+from app.services.ai_worker_lock import AIBusyError, INTERACTIVE_WAIT_SECONDS, ai_slot
+from app.services.audio_privacy_service import AudioInUseError, audio_privacy_service
+from app.services.background_worker import background_worker
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["practice-sessions"])
 
@@ -172,6 +186,8 @@ def _resolve_slide_document(db: Session, project_id: int, requested_document_id:
         return doc
 
     active_docs = document_repo.get_by_project_id(db, project_id, include_archived=False)
+    # While a new version is processing (or has failed) the previous one is still current.
+    active_docs.sort(key=lambda d: d.processing_status != "ready")
     pptx_docs = [
         d for d in active_docs
         if Path(d.original_filename or "").suffix.lower() in (".pptx", ".ppt")
@@ -188,6 +204,20 @@ def _resolve_slide_document(db: Session, project_id: int, requested_document_id:
         status_code=status.HTTP_400_BAD_REQUEST,
         detail="Đề tài chưa có tệp slide (.pptx hoặc .pdf) nào để mở chế độ Thuyết trình Slide.",
     )
+
+
+def _require_standard_target(target_questions: int, use_general_fallback: bool) -> None:
+    """Standard personalised sessions need at least 12 verified questions."""
+    minimum = question_generator_service.MIN_QUESTIONS
+    if not use_general_fallback and target_questions < minimum:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "target_below_minimum",
+                "message": f"Phiên luyện tập tiêu chuẩn yêu cầu tối thiểu {minimum} câu hỏi.",
+                "minimum": minimum,
+            },
+        )
 
 
 @router.post(
@@ -284,35 +314,26 @@ def create_practice_session(
         )
 
     # --- BRANCH: Mode A (Question & Answer Defense) ---
-    # Verify project has indexed document chunks
-    active_chunks = chunk_repo.get_active_chunks_by_project(db, project_id)
-    if not active_chunks:
+    # Generation takes minutes, longer than some proxies keep a request open, so the web app uses
+    # POST /projects/{project_id}/practice/question-generation instead of waiting here.
+    _require_standard_target(request.target_questions, request.use_general_fallback)
+    if get_active_generation_job(db, project_id) is not None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Đề tài chưa có tài liệu nào được xử lý hoàn tất để luyện tập.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Đề tài này đang có một lượt sinh câu hỏi chạy nền. Vui lòng đợi hoàn tất.",
         )
-
-    # Standard personalized practice sessions require at least 12 verified questions
-    min_standard = question_generator_service.MIN_QUESTIONS
-    if not request.use_general_fallback and request.target_questions < min_standard:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "code": "target_below_minimum",
-                "message": f"Phiên luyện tập tiêu chuẩn yêu cầu tối thiểu {min_standard} câu hỏi.",
-                "minimum": min_standard,
-            },
-        )
-
-    # 1. Generate questions (truthful error reporting — never silently replace with static templates)
     try:
-        generated_set = question_generator_service.generate_questions_for_project(
-            db=db,
-            project_id=project_id,
-            target_count=request.target_questions,
-            allow_fallback=request.use_general_fallback,
-            defer_draft_clear=True,
-        )
+        with ai_slot(timeout=INTERACTIVE_WAIT_SECONDS):
+            session_obj, db_questions = create_question_session(
+                db=db,
+                project=project,
+                target_questions=request.target_questions,
+                use_general_fallback=request.use_general_fallback,
+            )
+    except AIBusyError as busy_err:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(busy_err)
+        ) from busy_err
     except QuestionGenerationError as gen_err:
         raise HTTPException(
             status_code=gen_err.status_code,
@@ -322,67 +343,7 @@ def create_practice_session(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(val_err),
-        )
-
-    # Guard before writing session to DB: never persist an incomplete standard session
-    if not request.use_general_fallback:
-        from app.schemas.question import QuestionDifficulty as _QD
-        items = generated_set.questions
-        actual = Counter(q.difficulty for q in items)
-        expected_min = max(min_standard, request.target_questions)
-        if request.target_questions == min_standard:
-            counts = tuple(actual[t] for t in (_QD.EASY, _QD.MEDIUM, _QD.HARD))
-            tiers_valid = len(items) == min_standard and choose12(counts, STRICT_12) == counts
-        else:
-            quota = question_generator_service.quota_for_size(len(items))
-            tiers_valid = len(items) >= expected_min and all(
-                actual[t] >= n for t, n in quota.items()
-            )
-        if not tiers_valid:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={
-                    "code": "insufficient_verified_questions",
-                    "message": f"Bộ câu hỏi chưa đạt chuẩn {'đúng 12' if request.target_questions == min_standard else f'tối thiểu {expected_min}'} câu cân bằng độ khó.",
-                    "minimum": expected_min,
-                    "verified": len(items),
-                    "tier_counts": {
-                        "easy": actual[_QD.EASY],
-                        "medium": actual[_QD.MEDIUM],
-                        "hard": actual[_QD.HARD],
-                    },
-                    "can_resume": False,
-                    "stop_reason": "route_guard_rejected",
-                },
-            )
-
-    # 2. Create PracticeSession record & bulk insert questions atomically (no orphan session if insert fails)
-    try:
-        session_obj = session_repo.create(
-            db=db,
-            project_id=project_id,
-            mode=request.mode,
-            knowledge_profile_version=profile_version,
-        )
-
-        # 3. Bulk insert questions
-        db_questions = question_repo.bulk_create(
-            db=db,
-            session_id=session_obj.id,
-            items=generated_set.questions,
-        )
-    except Exception:
-        db.rollback()
-        raise
-
-    # Clear draft ONLY after DB persistence succeeds (Section 4.1)
-    if not request.use_general_fallback:
-        question_generator_service.clear_preserved_draft(
-            student_id=int(project.student_id or 0),
-            project_id=project_id,
-            active_chunks=active_chunks,
-            target_count=request.target_questions,
-        )
+        ) from val_err
 
     question_responses = _build_question_responses(db_questions)
 
@@ -401,6 +362,84 @@ def create_practice_session(
         presentation=_build_presentation_response(session_obj),
     )
 
+
+def _build_generation_response(job: QuestionGenerationJob) -> QuestionGenerationJobResponse:
+    return QuestionGenerationJobResponse(
+        id=job.id,
+        project_id=job.project_id,
+        status=job.status,
+        session_id=job.session_id,
+        target_questions=job.target_questions,
+        error=job.error_detail,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+    )
+
+
+def _require_generation_access(db: Session, current_user: User, project_id: int) -> None:
+    project = project_repo.get_by_id(db, project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy đề tài đồ án tốt nghiệp.",
+        )
+    if project.student_id != current_user.id and current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền tạo phiên luyện tập cho đề tài này.",
+        )
+
+
+@router.post(
+    "/projects/{project_id}/practice/question-generation",
+    response_model=QuestionGenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Sinh câu hỏi và tạo phiên vấn đáp trong nền (trả về ngay)",
+)
+def start_question_generation(
+    project_id: int,
+    request: QuestionGenerationRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> QuestionGenerationJobResponse:
+    """
+    Xếp hàng sinh câu hỏi rồi trả về ngay. Hỏi tiến độ bằng GET cùng đường dẫn; khi trạng thái là
+    'succeeded', `session_id` là phiên vừa tạo. Nếu đề tài đang có lượt chạy, trả về lượt đó thay
+    vì tạo thêm.
+    """
+    _require_generation_access(db, current_user, project_id)
+    _require_standard_target(request.target_questions, request.use_general_fallback)
+    if not chunk_repo.get_active_chunks_by_project(db, project_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=NO_INDEXED_DOCUMENT_MESSAGE
+        )
+
+    job, created = start_generation_job(
+        db,
+        project_id=project_id,
+        target_questions=request.target_questions,
+        use_general_fallback=request.use_general_fallback,
+    )
+    if created:
+        background_tasks.add_task(background_worker.submit, run_generation_job, job.id)
+    return _build_generation_response(job)
+
+
+@router.get(
+    "/projects/{project_id}/practice/question-generation",
+    response_model=Optional[QuestionGenerationJobResponse],
+    summary="Tiến độ của lượt sinh câu hỏi gần nhất (null nếu chưa có)",
+)
+def get_question_generation(
+    project_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Optional[QuestionGenerationJobResponse]:
+    _require_generation_access(db, current_user, project_id)
+    job = get_latest_generation_job(db, project_id)
+    return _build_generation_response(job) if job is not None else None
 
 
 @router.get(
@@ -651,7 +690,7 @@ def submit_presentation_recording(
         try:
             slide_idx = int(ev.get("slide_index"))
             elapsed_ms = int(round(float(ev.get("elapsed_ms", 0))))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Giá trị slide_index hoặc elapsed_ms không hợp lệ.",
@@ -721,10 +760,11 @@ def submit_presentation_recording(
     except HTTPException:
         raise
     except Exception as exc:
+        logger.error("Could not store the recording of session #%s: %s", session_id, exc)
         filepath.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Không thể lưu tệp âm thanh thuyết trình: {exc}",
+            detail="Không thể lưu tệp âm thanh thuyết trình trên máy chủ.",
         ) from exc
 
     if total_written < 100:
@@ -736,7 +776,7 @@ def submit_presentation_recording(
 
     # 3. Compute exact timing metrics across all visits & slides
     max_event_ms = max(ev["elapsed_ms"] for ev in parsed_events)
-    if duration_seconds is not None and duration_seconds > 0:
+    if duration_seconds is not None and math.isfinite(duration_seconds) and duration_seconds > 0:
         total_duration_ms = max(int(round(duration_seconds * 1000)), max_event_ms)
     else:
         total_duration_ms = max_event_ms
@@ -816,6 +856,7 @@ def submit_presentation_recording(
 
     # Enqueue single-pass Whisper STT + slide alignment on shared AI worker lock (12.3)
     background_tasks.add_task(
+        background_worker.submit,
         presentation_processing_pipeline.process_presentation,
         session_id,
     )
@@ -925,6 +966,7 @@ def retry_presentation_processing(
     db.commit()
 
     background_tasks.add_task(
+        background_worker.submit,
         presentation_processing_pipeline.process_presentation,
         session_id,
     )
@@ -1127,7 +1169,11 @@ def get_practice_session_progress(
         if st == "failed" and isinstance(ans.error_fields, dict):
             err_msg = ans.error_fields.get("error")
 
-        score = ans.evaluation.overall_score if ans.evaluation is not None else None
+        score = (
+            ans.evaluation.overall_score
+            if ans.evaluation is not None and not ans.evaluation.is_placeholder
+            else None
+        )
 
         progress_items.append(
             QuestionProgressItem(
@@ -1320,14 +1366,17 @@ def purge_session_all_audio(
         )
 
     answers = [q.answer for q in session_obj.questions if q.answer is not None]
-    purged_count, already_purged_count = audio_privacy_service.purge_session_audio(
-        db=db,
-        answers=answers,
-    )
-    pres_purged, pres_already = audio_privacy_service.purge_presentation_run_audio(
-        db=db,
-        presentation_run=session_obj.presentation_run,
-    )
+    try:
+        purged_count, already_purged_count = audio_privacy_service.purge_session_audio(
+            db=db,
+            answers=answers,
+        )
+        pres_purged, pres_already = audio_privacy_service.purge_presentation_run_audio(
+            db=db,
+            presentation_run=session_obj.presentation_run,
+        )
+    except AudioInUseError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     purged_count += pres_purged
     already_purged_count += pres_already
 

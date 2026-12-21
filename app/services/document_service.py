@@ -5,6 +5,7 @@ from typing import List, Optional
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models.document import Document
 from app.models.user import User
 from app.schemas.document import DocumentResponse, DocumentListResponse
@@ -12,15 +13,25 @@ from app.repositories.document_repo import document_repo
 from app.repositories.project_repo import project_repo
 from app.repositories.chunk_repo import chunk_repo
 from app.storage import storage_provider
-from app.services.document_extractor import document_extractor, ExtractedPage
+from app.services.document_extractor import (
+    DocumentExtractionError,
+    ExtractedPage,
+    document_extractor,
+)
 from app.services.chunking_service import chunking_service
-from app.services.embedding_service import embedding_service
+from app.services.ai_worker_lock import ai_slot
+from app.services.embedding_service import EmbeddingUnavailableError, embedding_service
 
 logger = logging.getLogger(__name__)
 
 
-MAX_FILE_SIZE_BYTES = 60 * 1024 * 1024  # 50 MB limit
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".pptx"}
+LEGACY_FORMATS = {".doc": ".docx", ".ppt": ".pptx"}
+IN_PROGRESS_STATUSES = ("extracting", "indexing")
+
+
+class DocumentProcessingError(RuntimeError):
+    """The document cannot be indexed; the message is shown to the user."""
 
 
 class DocumentService:
@@ -35,7 +46,7 @@ class DocumentService:
     ) -> DocumentResponse:
         """
         Validate, save file to disk, compute SHA-256 hash, and register in database.
-        Increments document version and archives previous versions.
+        The previous version is only archived once this one is ready.
         """
         # 1. Project existence & ownership check
         project = project_repo.get_by_id(db, project_id)
@@ -56,6 +67,14 @@ class DocumentService:
         # 2. Filename & Extension validation
         original_filename = file.filename or "tailieu"
         ext = Path(original_filename).suffix.lower()
+        if ext in LEGACY_FORMATS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Định dạng cũ '{ext}' không được hỗ trợ. "
+                    f"Vui lòng mở tệp và lưu lại thành {LEGACY_FORMATS[ext]} hoặc .pdf rồi tải lên."
+                ),
+            )
         if ext not in ALLOWED_EXTENSIONS:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -63,7 +82,8 @@ class DocumentService:
             )
 
         # 3. Read content & validate file size
-        content = file.file.read()
+        max_mb = settings.MAX_UPLOAD_SIZE_MB
+        content = file.file.read(max_mb * 1024 * 1024 + 1)
         file_size = len(content)
 
         if file_size == 0:
@@ -72,10 +92,10 @@ class DocumentService:
                 detail="Tệp rỗng. Vui lòng chọn tệp có nội dung.",
             )
 
-        if file_size > MAX_FILE_SIZE_BYTES:
+        if file_size > max_mb * 1024 * 1024:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Dung lượng tệp ({file_size / (1024 * 1024):.1f}MB) vượt quá giới hạn tối đa cho phép là 50MB.",
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Dung lượng tệp vượt quá giới hạn tối đa cho phép là {max_mb}MB.",
             )
 
         # 4. Compute SHA-256 hash
@@ -115,14 +135,7 @@ class DocumentService:
             processing_status="uploaded",
         )
 
-        # 9. Archive previous documents in the same category (slide deck vs thesis report)
-        document_repo.archive_older_versions(
-            db=db,
-            project_id=project_id,
-            active_doc_id=document.id,
-            active_filename=document.original_filename,
-        )
-
+        # The previous version stays current until this one is indexed (see process_document_pipeline).
         return DocumentResponse.model_validate(document)
 
     def get_project_documents(
@@ -150,7 +163,11 @@ class DocumentService:
             )
 
         docs = document_repo.get_by_project_id(db, project_id, include_archived=True)
-        active_ver = next((d.version for d in docs if not d.is_archived), None)
+        current = [d for d in docs if not d.is_archived]
+        active_ver = next(
+            (d.version for d in current if d.processing_status == "ready"),
+            current[0].version if current else None,
+        )
 
         return DocumentListResponse(
             documents=[DocumentResponse.model_validate(d) for d in docs],
@@ -205,8 +222,11 @@ class DocumentService:
         project_id: int,
         document_id: int,
         current_user: User,
-    ) -> None:
-        """Delete document file and record."""
+    ) -> Optional[Document]:
+        """
+        Delete the document file and record. When it was the current version, the newest earlier
+        version that is ready becomes current again and is returned.
+        """
         project = project_repo.get_by_id(db, project_id)
         if not project:
             raise HTTPException(
@@ -230,11 +250,60 @@ class DocumentService:
                 detail="Không tìm thấy tài liệu cần xóa.",
             )
 
-        # Delete physical file
-        storage_provider.delete_file(document.storage_path)
+        if document.processing_status in IN_PROGRESS_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Tài liệu đang được xử lý. Vui lòng đợi hoàn tất rồi xoá.",
+            )
 
-        # Delete from database
+        storage_path = document.storage_path
+        remaining = [
+            d
+            for d in document_repo.get_same_group_documents(db, project_id, document.original_filename)
+            if d.id != document.id
+        ]
         document_repo.delete(db, document)
+        storage_provider.delete_file(storage_path)
+
+        if any(not d.is_archived and d.processing_status == "ready" for d in remaining):
+            return None
+        previous = next((d for d in remaining if d.processing_status == "ready"), None)
+        if previous is not None:
+            chunk_repo.restore_document(db, previous)
+        return previous
+
+    def requeue_document(
+        self,
+        db: Session,
+        project_id: int,
+        document_id: int,
+        current_user: User,
+    ) -> DocumentResponse:
+        """Reset a failed or finished document so the caller can queue it for processing again."""
+        project = project_repo.get_by_id(db, project_id)
+        if not project or (project.student_id != current_user.id and current_user.role != "admin"):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Không tìm thấy đề tài đồ án tốt nghiệp.",
+            )
+        document = document_repo.get_by_id(db, document_id)
+        if not document or document.project_id != project_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Không tìm thấy tài liệu cần xử lý lại.",
+            )
+        if document.processing_status not in ("failed", "ready"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Tài liệu này đang được xử lý.",
+            )
+        if document.is_archived:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Phiên bản cũ đã lưu trữ không cần xử lý lại.",
+            )
+        document_repo.update_status(db, document, status="uploaded")
+        return DocumentResponse.model_validate(document)
 
     def extract_document_text(
         self,
@@ -276,122 +345,95 @@ class DocumentService:
         db_session: Optional[Session] = None,
     ) -> int:
         """
-        Background Pipeline:
-        1. Status -> 'extracting': Extract text page/slide-wise from PDF/DOCX/PPTX.
-        2. Status -> 'indexing': Split text into overlapping semantic chunks with page provenance.
-        3. Save chunks into 'document_chunks' table with is_active = True.
-        4. Deactivate older chunks from previous versions.
-        5. Status -> 'ready'.
-        Returns total chunks created.
+        Background pipeline: extract text -> split into passages -> embed -> publish.
+
+        Publishing replaces the passages and archives the previous version in one transaction, so
+        a document that fails at any step leaves the previous version in use.
+        Returns the number of passages, or 0 on failure.
         """
         from app.db.session import SessionLocal
 
-        close_session = False
-        db = db_session
-        if db is None:
-            db = SessionLocal()
-            close_session = True
+        with ai_slot():
+            db = db_session or SessionLocal()
+            try:
+                return self._process_document(db, document_id)
+            finally:
+                if db_session is None:
+                    db.close()
+
+    def _process_document(self, db: Session, document_id: int) -> int:
+        document = document_repo.get_by_id(db, document_id)
+        if not document:
+            logger.warning(f"Document #{document_id} was deleted before it could be processed.")
+            return 0
 
         try:
-            document = document_repo.get_by_id(db, document_id)
-            if not document:
-                logger.error(f"Pipeline error: Document ID {document_id} not found.")
-                return 0
-
             abs_path = storage_provider.get_file_path(document.storage_path)
             if not abs_path or not abs_path.is_file():
-                document_repo.update_status(
-                    db, document, status="failed", error_message="Tệp tài liệu không tồn tại trên hệ thống lưu trữ."
-                )
-                return 0
+                raise DocumentProcessingError("Tệp tài liệu không tồn tại trên hệ thống lưu trữ.")
 
-            # 1. Extraction phase
             document_repo.update_status(db, document, status="extracting")
             pages = document_extractor.extract(abs_path, document.original_filename)
-
             if not pages:
-                document_repo.update_status(
-                    db,
-                    document,
-                    status="failed",
-                    error_message="Không trích xuất được nội dung văn bản từ tệp (tệp rỗng hoặc PDF dạng ảnh scan).",
+                raise DocumentProcessingError(
+                    "Không trích xuất được nội dung văn bản từ tệp (tệp rỗng hoặc PDF dạng ảnh scan)."
                 )
-                return 0
 
-            # 2. Indexing / Chunking phase
             document_repo.update_status(db, document, status="indexing")
             chunks = chunking_service.chunk_extracted_pages(pages)
-
             if not chunks:
-                document_repo.update_status(
-                    db,
-                    document,
-                    status="failed",
-                    error_message="Không thể chia nhỏ đoạn văn bản từ tài liệu.",
+                raise DocumentProcessingError("Không thể chia nhỏ đoạn văn bản từ tài liệu.")
+
+            embeddings = embedding_service.embed_batch([c.text for c in chunks])
+
+            others = [
+                d
+                for d in document_repo.get_same_group_documents(
+                    db, document.project_id, document.original_filename
                 )
-                return 0
-
-            # 3. Generate Vector Embeddings (1024 dims via bge-m3 / Ollama)
-            chunk_texts = [c.text for c in chunks]
-            embeddings = embedding_service.embed_batch(chunk_texts)
-
-            # 4. Persist chunks with embeddings
-            chunk_repo.bulk_create_chunks(
+                if d.id != document.id
+            ]
+            newer_is_ready = any(
+                d.version > document.version and d.processing_status == "ready" for d in others
+            )
+            chunk_repo.publish_document_chunks(
                 db=db,
-                project_id=document.project_id,
-                document_id=document.id,
+                document=document,
                 chunks=chunks,
                 embeddings=embeddings,
+                embedding_model=embedding_service.model,
+                superseded_document_ids=[d.id for d in others if d.version < document.version],
+                superseded_by_newer=newer_is_ready,
             )
-
-            # 5. Anti-Stale Guard: deactivate older versions' chunks in the same document category
-            superseded_doc_ids = document_repo.get_same_group_other_ids(
-                db=db,
-                project_id=document.project_id,
-                active_doc_id=document.id,
-                active_filename=document.original_filename,
-            )
-            chunk_repo.deactivate_older_chunks(
-                db=db,
-                project_id=document.project_id,
-                active_document_id=document.id,
-                target_document_ids=superseded_doc_ids,
-            )
-
-            # 6. Mark as ready
-            document_repo.update_status(db, document, status="ready", error_message=None)
-            logger.info(
-                f"Successfully processed document {document.id} ({document.original_filename}): {len(chunks)} chunks embedded and indexed."
-            )
-
-            # 7. Auto-trigger Knowledge Profile synthesis (Phase 6, Step 6.3)
-            try:
-                from app.services.knowledge_profile_service import knowledge_profile_service
-                knowledge_profile_service.generate_profile(db=db, project_id=document.project_id)
-                logger.info(
-                    f"Auto-generated knowledge profile for project {document.project_id} after document {document.id} upload."
-                )
-            except Exception as kp_err:
-                logger.warning(
-                    f"Auto knowledge profile generation non-fatal warning for project {document.project_id}: {kp_err}"
-                )
-
-            return len(chunks)
-
+            logger.info(f"Document #{document.id} is ready: {len(chunks)} passages indexed.")
         except Exception as e:
-            logger.error(f"Error processing document {document_id}: {e}", exc_info=True)
-            try:
-                document = document_repo.get_by_id(db, document_id)
-                if document:
-                    document_repo.update_status(
-                        db, document, status="failed", error_message=f"Lỗi xử lý tài liệu: {str(e)}"
-                    )
-            except Exception:
-                pass
+            db.rollback()
+            if isinstance(e, (DocumentProcessingError, EmbeddingUnavailableError, DocumentExtractionError)):
+                logger.warning(f"Document #{document_id} could not be processed: {e}")
+                message = str(e)
+            else:
+                # Unexpected errors may contain server paths; keep them in the log only.
+                logger.error(f"Error processing document {document_id}: {e}", exc_info=True)
+                message = "Lỗi máy chủ khi xử lý tài liệu. Vui lòng bấm Xử lý lại."
+            document = document_repo.get_by_id(db, document_id)
+            if document:
+                document_repo.update_status(db, document, status="failed", error_message=message)
             return 0
-        finally:
-            if close_session:
-                db.close()
+
+        if not newer_is_ready:
+            self._refresh_knowledge_profile(db, document.project_id)
+        return len(chunks)
+
+    @staticmethod
+    def _refresh_knowledge_profile(db: Session, project_id: int) -> None:
+        """The document stays usable even when its summary cannot be generated."""
+        from app.services.knowledge_profile_service import knowledge_profile_service
+
+        try:
+            knowledge_profile_service.generate_profile(db=db, project_id=project_id)
+        except Exception as e:
+            db.rollback()
+            logger.warning(f"Could not refresh the knowledge profile of project {project_id}: {e}")
 
 
 document_service = DocumentService()
