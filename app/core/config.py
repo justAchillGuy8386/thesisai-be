@@ -60,9 +60,6 @@ class Settings(BaseSettings):
             )
         return key
 
-    # Code a lecturer must enter to register. Empty: lecturers cannot register.
-    LECTURER_INVITE_CODE: str = ""
-
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]
     CORS_ORIGIN_REGEX: str = ""

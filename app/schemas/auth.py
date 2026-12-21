@@ -1,5 +1,5 @@
 ﻿from datetime import datetime
-from typing import Literal, Optional
+from typing import Literal
 from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
 
 
@@ -22,9 +22,6 @@ class UserRegisterRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=72, description="Mật khẩu từ 8 ký tự")
     role: Literal["student", "lecturer"] = Field(
         default="student", description="Vai trò: student (mặc định) hoặc lecturer"
-    )
-    invite_code: Optional[str] = Field(
-        default=None, max_length=200, description="Mã giảng viên, bắt buộc khi role là lecturer"
     )
 
     @field_validator("password")

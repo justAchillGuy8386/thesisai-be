@@ -1,23 +1,15 @@
-"""Registration rules, login limits, public endpoints and checks on generated questions."""
+"""Registration rules, public endpoints and checks on generated questions."""
 import subprocess
 import sys
 
 import pytest
 
 from app.core.config import settings
-from app.core.login_limiter import MAX_FAILURES, WINDOW_SECONDS, login_limiter
 from app.schemas.question import QuestionDifficulty
 from app.services.evaluation_service import evaluation_service
 from app.services.question_generator import QuestionGeneratorService
 from app.services.rag_retriever import RetrievedChunk, rag_retriever
 from tests.test_access_control import make_user
-
-
-@pytest.fixture(autouse=True)
-def _fresh_limiter():
-    login_limiter._failures.clear()
-    yield
-    login_limiter._failures.clear()
 
 
 def register(client, **overrides):
@@ -32,29 +24,25 @@ def test_password_length(api_client, password, status):
     assert register(api_client, password=password).status_code == status
 
 
-def test_lecturer_needs_the_invite_code(api_client, monkeypatch):
-    assert register(api_client, role="lecturer").status_code == 403
-    monkeypatch.setattr(settings, "LECTURER_INVITE_CODE", "ma-giang-vien")
-    assert register(api_client, role="lecturer", invite_code="sai").status_code == 403
-    created = register(api_client, role="lecturer", invite_code="ma-giang-vien")
-    assert created.status_code == 201 and created.json()["role"] == "lecturer"
+@pytest.mark.parametrize("role", ["student", "lecturer"])
+def test_user_chooses_the_role_when_registering(api_client, role):
+    created = register(api_client, role=role)
+    assert created.status_code == 201 and created.json()["role"] == role
 
 
-def test_login_is_blocked_after_too_many_failures(api_client, monkeypatch):
+def test_admin_cannot_be_chosen_when_registering(api_client):
+    assert register(api_client, role="admin").status_code == 422
+
+
+def test_wrong_passwords_never_lock_the_account(api_client):
     register(api_client)
 
-    def login(password, email="a@example.com"):
-        return api_client.post("/api/auth/login", json={"email": email, "password": password})
+    def login(password):
+        payload = {"email": "a@example.com", "password": password}
+        return api_client.post("/api/auth/login", json=payload).status_code
 
-    for _ in range(MAX_FAILURES):
-        assert login("sai").status_code == 401
-    blocked = login("mat-khau-1")
-    assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) > 0
-    assert login("sai", email="b@example.com").status_code == 401
-
-    now = login_limiter._failures["a@example.com"][-1]
-    monkeypatch.setattr("app.core.login_limiter.time.monotonic", lambda: now + WINDOW_SECONDS + 1)
-    assert login("mat-khau-1").status_code == 200
+    assert {login("sai") for _ in range(12)} == {401}
+    assert login("mat-khau-1") == 200
 
 
 def test_public_health_reveals_nothing(db_session, api_client):
