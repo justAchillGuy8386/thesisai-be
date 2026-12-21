@@ -27,5 +27,5 @@ COPY . .
 # Expose FastAPI port
 EXPOSE 8000
 
-# Start FastAPI via uvicorn
+# One worker only: the job queue, the AI lock and the login limiter live in this process
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
