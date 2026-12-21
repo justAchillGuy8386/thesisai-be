@@ -10,6 +10,7 @@ from app.services.audio_privacy_service import run_scheduled_audio_purge_once
 from app.services.presentation_processing_pipeline import (
     recover_interrupted_presentation_runs,
 )
+from app.services.startup_recovery import recover_interrupted_work
 
 logger = logging.getLogger(__name__)
 
@@ -18,15 +19,16 @@ AUDIO_PURGE_INTERVAL_SECONDS: float = 3600.0
 
 
 def _run_startup_recovery() -> None:
-    """Run one-time startup recovery for interrupted Mode B presentation runs."""
-    try:
-        recover_interrupted_presentation_runs()
-    except Exception as exc:
-        logger.error(
-            "Startup recovery skipped due to unexpected error: %s",
-            exc,
-            exc_info=True,
-        )
+    """Mark work left unfinished by the previous process as failed and retryable."""
+    for recover in (recover_interrupted_presentation_runs, recover_interrupted_work):
+        try:
+            recover()
+        except Exception as exc:
+            logger.error(
+                "Startup recovery skipped due to unexpected error: %s",
+                exc,
+                exc_info=True,
+            )
 
 
 def _is_periodic_purge_enabled() -> bool:
@@ -83,7 +85,7 @@ async def _periodic_audio_purge_loop(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # 1. Recover interrupted Mode B runs BEFORE sweeping expired audio (P0 -> P1 order).
+    # 1. Recover interrupted work BEFORE sweeping expired audio (P0 -> P1 order).
     _run_startup_recovery()
 
     # 2. Run initial expired-audio sweep at startup, then repeat every AUDIO_PURGE_INTERVAL_SECONDS.
@@ -116,9 +118,10 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
-    docs_url=f"{settings.API_V1_STR}/docs",
-    redoc_url=f"{settings.API_V1_STR}/redoc",
+    # The API description is a map for attackers; publish it only while developing.
+    openapi_url=f"{settings.API_V1_STR}/openapi.json" if settings.DEBUG else None,
+    docs_url=f"{settings.API_V1_STR}/docs" if settings.DEBUG else None,
+    redoc_url=f"{settings.API_V1_STR}/redoc" if settings.DEBUG else None,
     lifespan=lifespan,
 )
 
@@ -142,7 +145,6 @@ app.include_router(api_router, prefix=settings.API_V1_STR)
 def root():
     return {
         "message": f"Welcome to {settings.PROJECT_NAME}",
-        "docs": f"{settings.API_V1_STR}/docs",
         "health": f"{settings.API_V1_STR}/health",
     }
 

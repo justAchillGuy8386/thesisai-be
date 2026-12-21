@@ -1,17 +1,69 @@
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
+# Keep table blocks inside one passage (see ChunkingService.target_chunk_size).
+MAX_TABLE_BLOCK_CHARS = 600
+MAX_DOCX_BLOCK_CHARS = 1600
+_TABLE_CAPTION_RE = re.compile(r"^bảng\s+[\d.IVX]+", re.IGNORECASE)
+
 
 @dataclass
 class ExtractedPage:
-    """Represents text extracted from a single page or slide with section metadata."""
-    page_number: int
+    """
+    Text of one page or slide, or of one part of a DOCX section.
+
+    `page_number` is None for DOCX: page breaks are decided when Word lays the file out, so the
+    file itself does not say which page a paragraph is on.
+    """
+    page_number: Optional[int]
     section_title: Optional[str]
     text: str
+
+
+class DocumentExtractionError(ValueError):
+    """The file cannot be read; the message is shown to the user and holds no server path."""
+
+
+def _unreadable(kind: str) -> str:
+    return f"Không đọc được tệp {kind}. Tệp có thể bị hỏng, có mật khẩu hoặc sai định dạng."
+
+
+def _table_blocks(table, caption: Optional[str]) -> List[str]:
+    """
+    Render a DOCX table as "cell | cell" lines, split into blocks that repeat the caption and the
+    header row so that every block still says which table and columns it belongs to.
+    """
+    rows: List[str] = []
+    for row in table.rows:
+        cells: List[str] = []
+        previous = None
+        for cell in row.cells:
+            # A merged cell is returned once for every column it spans.
+            if cell._tc is previous:
+                continue
+            previous = cell._tc
+            cells.append(" ".join(cell.text.split()))
+        if any(cells):
+            rows.append(" | ".join(cells))
+    if not rows:
+        return []
+
+    header = rows[0]
+    prefix = [caption, header] if caption else [header]
+    blocks: List[str] = []
+    current = list(prefix)
+    for row in rows[1:]:
+        if len(current) > len(prefix) and sum(map(len, current)) + len(row) > MAX_TABLE_BLOCK_CHARS:
+            blocks.append("\n".join(current))
+            current = list(prefix)
+        current.append(row)
+    blocks.append("\n".join(current))
+    return blocks
 
 
 class DocumentExtractor:
@@ -43,7 +95,7 @@ class DocumentExtractor:
                     )
         except Exception as e:
             logger.error(f"Error extracting text from PDF {file_path}: {e}")
-            raise ValueError(f"Không thể đọc file PDF: {str(e)}")
+            raise DocumentExtractionError(_unreadable("PDF")) from e
 
         return pages
 
@@ -51,63 +103,60 @@ class DocumentExtractor:
         """Extract text organized by headings and logical blocks from DOCX."""
         import docx
 
+        from docx.table import Table
+
         pages: List[ExtractedPage] = []
         try:
             doc = docx.Document(str(file_path))
             current_title = "Phần mở đầu"
-            current_paragraphs: List[str] = []
-            virtual_page = 1
+            blocks: List[str] = []
 
-            for p in doc.paragraphs:
-                text = p.text.strip()
+            def flush() -> None:
+                if blocks:
+                    pages.append(
+                        ExtractedPage(
+                            page_number=None,
+                            section_title=current_title,
+                            text="\n\n".join(blocks),
+                        )
+                    )
+                    blocks.clear()
+
+            # Paragraphs and tables in the order they appear in the document
+            for item in doc.iter_inner_content():
+                if isinstance(item, Table):
+                    caption = blocks[-1] if blocks and _TABLE_CAPTION_RE.match(blocks[-1]) else None
+                    if caption:
+                        blocks.pop()
+                    for table_block in _table_blocks(item, caption):
+                        blocks.append(table_block)
+                        if sum(map(len, blocks)) >= MAX_DOCX_BLOCK_CHARS:
+                            flush()
+                    continue
+
+                text = item.text.strip()
                 if not text:
                     continue
 
-                # Check if paragraph is a Heading or Title
-                style_name = p.style.name if p.style else ""
+                style_name = item.style.name if item.style else ""
                 is_heading = (
                     style_name.startswith("Heading")
                     or style_name.startswith("TieuDe")
                     or "Title" in style_name
                 )
-
                 if is_heading:
-                    if current_paragraphs:
-                        pages.append(
-                            ExtractedPage(
-                                page_number=virtual_page,
-                                section_title=current_title,
-                                text="\n\n".join(current_paragraphs),
-                            )
-                        )
-                        virtual_page += 1
-                        current_paragraphs = []
-                    current_title = text
-                else:
-                    current_paragraphs.append(text)
-                    # Group into approximate pages if length exceeds ~1600 characters
-                    if sum(len(x) for x in current_paragraphs) >= 1600:
-                        pages.append(
-                            ExtractedPage(
-                                page_number=virtual_page,
-                                section_title=current_title,
-                                text="\n\n".join(current_paragraphs),
-                            )
-                        )
-                        virtual_page += 1
-                        current_paragraphs = []
+                    flush()
+                    current_title = text[:255]
+                    continue
 
-            if current_paragraphs:
-                pages.append(
-                    ExtractedPage(
-                        page_number=virtual_page,
-                        section_title=current_title,
-                        text="\n\n".join(current_paragraphs),
-                    )
-                )
+                blocks.append(text)
+                if sum(map(len, blocks)) >= MAX_DOCX_BLOCK_CHARS:
+                    flush()
+
+            flush()
         except Exception as e:
             logger.error(f"Error extracting text from DOCX {file_path}: {e}")
-            raise ValueError(f"Không thể đọc file DOCX: {str(e)}")
+            raise DocumentExtractionError(_unreadable("DOCX")) from e
 
         return pages
 
@@ -160,7 +209,7 @@ class DocumentExtractor:
                     )
         except Exception as e:
             logger.error(f"Error extracting text from PPTX {file_path}: {e}")
-            raise ValueError(f"Không thể đọc file PPTX: {str(e)}")
+            raise DocumentExtractionError(_unreadable("PPTX")) from e
 
         return slides
 
@@ -169,12 +218,12 @@ class DocumentExtractor:
         ext = Path(filename).suffix.lower()
         if ext == ".pdf":
             return self.extract_from_pdf(file_path)
-        elif ext in [".docx", ".doc"]:
+        elif ext == ".docx":
             return self.extract_from_docx(file_path)
-        elif ext in [".pptx", ".ppt"]:
+        elif ext == ".pptx":
             return self.extract_from_pptx(file_path)
         else:
-            raise ValueError(f"Định dạng tệp '{ext}' không được hỗ trợ. Chỉ hỗ trợ .pdf, .docx, .pptx.")
+            raise DocumentExtractionError(f"Định dạng tệp '{ext}' không được hỗ trợ. Chỉ hỗ trợ .pdf, .docx, .pptx.")
 
 
 document_extractor = DocumentExtractor()

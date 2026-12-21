@@ -1,7 +1,7 @@
 import logging
 import re
 import time
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Optional, Set
 import httpx
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -15,6 +15,8 @@ from app.repositories.question_repo import question_repo
 from app.repositories.session_repo import session_repo
 from app.repositories.project_repo import project_repo
 from app.repositories.chunk_repo import chunk_repo
+from app.services.embedding_service import EmbeddingUnavailableError
+from app.services.rag_retriever import rag_retriever
 from app.repositories.evaluation_repo import evaluation_repo
 from app.services.answer_rubric import (
     FINDINGS_JSON_SCHEMA,
@@ -44,6 +46,8 @@ class EvaluationService:
 
     NUM_CTX = 8192
     MAX_ATTEMPTS = 2
+    # Passages retrieved by what the student said, besides those tied to the question
+    SPOKEN_EVIDENCE = 2
 
     def __init__(
         self,
@@ -120,7 +124,16 @@ class EvaluationService:
             for cid in question.source_chunk_ids:
                 chk = chunk_repo.get_by_id(db, cid)
                 if chk and chk.text:
-                    source_chunks_text.append(f"[Trang {chk.page_number}]: {chk.text[:800]}")
+                    source_chunks_text.append(f"[{chk.location_label}]: {chk.text[:800]}")
+
+        source_chunks_text.extend(
+            self._retrieve_spoken_evidence(
+                db,
+                project_id=project.id if project else None,
+                transcript=transcript,
+                exclude_ids=set(question.source_chunk_ids or []),
+            )
+        )
 
         # 4. Gọi LLM để đánh giá Content Score (80% trọng số)
         llm_result = self._evaluate_with_llm(
@@ -195,6 +208,32 @@ class EvaluationService:
         )
         return evaluation
 
+    def _retrieve_spoken_evidence(
+        self,
+        db: Session,
+        project_id: Optional[int],
+        transcript: str,
+        exclude_ids: Set[int],
+    ) -> List[str]:
+        """
+        Passages of the thesis closest to what the student said, so a correct detail from another
+        part of the thesis is not mistaken for an error. Scoring continues without them.
+        """
+        if project_id is None:
+            return []
+        try:
+            found = rag_retriever.retrieve(
+                db,
+                project_id=project_id,
+                query=transcript[:1500],
+                top_k=self.SPOKEN_EVIDENCE + len(exclude_ids),
+            )
+        except EmbeddingUnavailableError as e:
+            logger.warning("Không tìm được bằng chứng theo lời sinh viên: %s", e)
+            return []
+        extra = [c for c in found if c.chunk_id not in exclude_ids][: self.SPOKEN_EVIDENCE]
+        return [f"{c.format_citation()}: {c.text[:500]}" for c in extra]
+
     def _calculate_delivery_score(
         self, speech_metrics: Dict[str, Any]
     ) -> tuple[Optional[float], Dict[str, Optional[float]]]:
@@ -255,6 +294,7 @@ class EvaluationService:
             ],
             "format": FINDINGS_JSON_SCHEMA,
             "stream": False,
+            "keep_alive": settings.OLLAMA_KEEP_ALIVE,
             "options": {"temperature": 0.1, "num_ctx": self.NUM_CTX, "num_predict": 1600},
         }
 
@@ -267,7 +307,7 @@ class EvaluationService:
             except httpx.HTTPError as e:
                 logger.error("Ollama không phản hồi khi chấm điểm: %s", e)
                 raise EvaluationUnavailableError(
-                    "Mô hình AI chấm điểm không phản hồi. Bản ghi lời đã được lưu, bạn có thể bấm Chấm lại sau."
+                    "Mô hình AI chấm điểm không phản hồi. Bản ghi lời đã được lưu, bạn có thể thử lại sau."
                 ) from e
             except (KeyError, TypeError, ValueError) as e:
                 logger.warning("Phản hồi Ollama không đúng cấu trúc (lần %d): %s", attempt, e)
@@ -281,7 +321,7 @@ class EvaluationService:
             return score_findings(findings, points, transcript, question.question_text)
 
         raise EvaluationUnavailableError(
-            "Mô hình AI trả về kết quả chấm không hợp lệ. Bản ghi lời đã được lưu, bạn có thể bấm Chấm lại."
+            "Mô hình AI trả về kết quả chấm không hợp lệ. Bản ghi lời đã được lưu, bạn có thể thử lại."
         )
 
     def _extract_matching_keywords(self, transcript: str, outline: str) -> List[str]:

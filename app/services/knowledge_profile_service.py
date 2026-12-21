@@ -18,6 +18,7 @@ from app.repositories.project_repo import project_repo
 from app.repositories.chunk_repo import chunk_repo
 from app.repositories.document_repo import document_repo
 from app.repositories.knowledge_profile_repo import knowledge_profile_repo
+from app.services.ai_worker_lock import ai_slot
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +71,15 @@ Trả về DUY NHẤT một chuỗi JSON hợp lệ (không kèm markdown ```jso
 class KnowledgeProfileService:
     """Service to synthesize and extract thesis knowledge profile using local LLM."""
 
+    # About 3,000 tokens of thesis text, which leaves room for the answer in an 8K context.
+    MAX_PASSAGES = 14
+    PASSAGE_CHARS = 500
+
     def __init__(
         self,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = 300.0,
     ):
         self.base_url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
         self.model = model or settings.LLM_MODEL
@@ -99,30 +104,26 @@ class KnowledgeProfileService:
             docs = document_repo.get_by_project_id(db, project_id)
             if not docs:
                 raise ValueError("Đề tài chưa có tài liệu nào được tải lên.")
-            active_doc_id = docs[0].id
+            source_ids = [docs[0].id]
         else:
-            active_doc_id = active_chunks[0].document_id
+            source_ids = sorted({c.document_id for c in active_chunks})
 
         # 2. Mark profile as generating
-        profile = knowledge_profile_repo.create_or_update(
-            db=db,
-            project_id=project_id,
-            profile_json={},
-            source_document_ids=[active_doc_id],
-            status="generating",
-        )
+        profile = knowledge_profile_repo.mark_generating(db, project_id)
 
         try:
             # 3. Call local LLM or fallback synthesis
-            data = self._synthesize_with_llm_or_fallback(project, active_chunks)
+            with ai_slot():
+                data = self._synthesize_with_llm_or_fallback(project, active_chunks)
 
             # 4. Save profile as ready
             profile = knowledge_profile_repo.create_or_update(
                 db=db,
                 project_id=project_id,
                 profile_json=data.model_dump(),
-                source_document_ids=[active_doc_id],
+                source_document_ids=source_ids,
                 status="ready",
+                version=profile.version + 1 if profile.profile_json else profile.version,
             )
             logger.info(f"Knowledge Profile for project {project_id} successfully generated.")
             return profile
@@ -165,13 +166,30 @@ class KnowledgeProfileService:
         project: ThesisProject,
         chunks: List[DocumentChunk],
     ) -> KnowledgeProfileData:
-        """Call Ollama LLM to generate structured profile, fallback if unreachable."""
-        llm_result = self._call_ollama_llm(project, chunks)
+        """
+        Profile written by the LLM or, when it does not answer, a generic template for the field.
+        `source` records which one it is, so the template is never presented as an analysis.
+        """
+        llm_result = self._call_ollama_llm(project, chunks) if chunks else None
         if llm_result:
+            llm_result.source = "llm"
             return llm_result
 
-        logger.info(f"Ollama LLM ({self.model}) currently unavailable. Using intelligent heuristic synthesis.")
-        return self._heuristic_synthesis(project, chunks)
+        logger.warning(f"Ollama ({self.model}) gave no usable profile. Using the generic template.")
+        template = self._heuristic_synthesis(project, chunks)
+        template.source = "template"
+        return template
+
+    @classmethod
+    def _sample_chunks(cls, chunks: List[DocumentChunk]) -> List[DocumentChunk]:
+        """Passages spread evenly over the thesis, without cover pages, contents or references."""
+        from app.services.question_generator import question_generator_service
+
+        usable = question_generator_service._filter_usable_chunks(chunks) or list(chunks)
+        if len(usable) <= cls.MAX_PASSAGES:
+            return usable
+        step = len(usable) / cls.MAX_PASSAGES
+        return [usable[int(i * step)] for i in range(cls.MAX_PASSAGES)]
 
     def _call_ollama_llm(
         self,
@@ -180,11 +198,8 @@ class KnowledgeProfileService:
     ) -> Optional[KnowledgeProfileData]:
         """Call local Ollama /api/chat with strict JSON output adapted to student's major."""
         try:
-            # Select 6-8 representative chunks across document for fast CPU inference
-            step = max(1, len(chunks) // 6) if chunks else 1
-            sampled = chunks[::step][:6] if chunks else []
             chunk_context = "\n\n".join(
-                [f"[Trang {c.page_number or '?'}] {c.text[:250]}" for c in sampled]
+                f"[{c.location_label}] {c.text[:self.PASSAGE_CHARS]}" for c in self._sample_chunks(chunks)
             )
 
             major_str = project.topic or "Tất cả các ngành đào tạo Đại học"
@@ -199,7 +214,7 @@ CÁC TRÍCH ĐOẠN TỪ BÁO CÁO:
 
 Hãy đọc kỹ và tạo Hồ sơ Tri thức Đồ án chuẩn JSON theo đúng định dạng học thuật được hướng dẫn."""
 
-            with httpx.Client(timeout=90.0) as client:
+            with httpx.Client(timeout=self.timeout) as client:
                 res = client.post(
                     f"{self.base_url}/api/chat",
                     json={
@@ -208,11 +223,13 @@ Hãy đọc kỹ và tạo Hồ sơ Tri thức Đồ án chuẩn JSON theo đún
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": user_prompt},
                         ],
-                        "format": "json",
+                        "format": KnowledgeProfileData.model_json_schema(),
+                        "keep_alive": settings.OLLAMA_KEEP_ALIVE,
                         "stream": False,
                         "options": {
                             "temperature": 0.2,
-                            "num_predict": 700,
+                            "num_ctx": 8192,
+                            "num_predict": 1800,
                         },
                     },
                 )
@@ -222,10 +239,13 @@ Hãy đọc kỹ và tạo Hồ sơ Tri thức Đồ án chuẩn JSON theo đún
                     clean_json = re.sub(r"^```json\s*", "", content.strip())
                     clean_json = re.sub(r"\s*```$", "", clean_json)
                     parsed = json.loads(clean_json)
-                    return KnowledgeProfileData(**parsed)
+                    data = KnowledgeProfileData(**parsed)
+                    if data.summary.strip() and data.anticipated_questions:
+                        return data
+                    logger.warning("The LLM returned an incomplete knowledge profile.")
 
         except Exception as e:
-            logger.debug(f"Ollama chat call failed or timed out: {e}")
+            logger.warning(f"Knowledge profile LLM call failed: {e}")
             return None
 
         return None

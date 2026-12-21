@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -19,6 +19,10 @@ class KnowledgeProfileData(BaseModel):
     contributions: List[str] = Field(default_factory=list, description="Đóng góp mới hoặc tính ứng dụng thực tiễn")
     defense_weaknesses: List[str] = Field(default_factory=list, description="Điểm yếu tiềm ẩn hoặc lỗ hổng dễ bị chất vấn")
     anticipated_questions: List[AnticipatedQuestion] = Field(default_factory=list, description="Bộ câu hỏi dự kiến theo 3 vai trò")
+    source: Optional[Literal["llm", "template"]] = Field(
+        default=None,
+        description="llm: phân tích từ tài liệu; template: nội dung mẫu theo ngành; null: tạo trước khi có trường này",
+    )
 
 
 class KnowledgeProfileResponse(BaseModel):

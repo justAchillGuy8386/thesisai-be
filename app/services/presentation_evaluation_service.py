@@ -41,6 +41,14 @@ DISCLAIMER_TEXT = (
 )
 
 
+def _citation_label(citation: Dict[str, Any]) -> str:
+    """DOCX passages have no page number, only the section they belong to."""
+    if citation.get("page_number"):
+        return f"Trang {citation['page_number']}"
+    section = citation.get("section_title")
+    return f"Mục {section}" if section else "Tài liệu"
+
+
 def _require_non_empty_text(value: Any, field_name: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"Trường '{field_name}' phải là chuỗi văn bản hợp lệ.")
@@ -255,7 +263,7 @@ class PresentationEvaluationService:
                         "duration_seconds": record["duration_seconds"],
                         "audio_timestamp": self._fmt_ms(audio_start_ms),
                         "thesis_snippets": [
-                            f"[Trang {c['page_number'] or '?'} - {c['document_filename']}]: {c['snippet'][:180]}"
+                            f"[{_citation_label(c)} - {c['document_filename']}]: {c['snippet'][:180]}"
                             for c in cites[:2]
                         ],
                     }
@@ -462,6 +470,7 @@ class PresentationEvaluationService:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
+            "keep_alive": settings.OLLAMA_KEEP_ALIVE,
             "options": {
                 "temperature": 0.3,
                 "top_p": 0.9,
@@ -570,7 +579,7 @@ class PresentationEvaluationService:
             scored: List[Tuple[float, DocumentChunk, str]] = []
             for ch, fname, c_vec in thesis_chunks:
                 sim = self._cosine(s_vec, c_vec)
-                if sim >= 0.35:
+                if sim >= settings.RAG_MIN_SIMILARITY:
                     scored.append((sim, ch, fname))
             scored.sort(key=lambda x: x[0], reverse=True)
             top: List[Dict[str, Any]] = []

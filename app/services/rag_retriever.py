@@ -40,7 +40,7 @@ class RagRetriever:
         self,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout_seconds: float = 35.0,
+        timeout_seconds: float = 120.0,
     ):
         self.base_url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
         self.model = model or settings.LLM_MODEL
@@ -52,7 +52,7 @@ class RagRetriever:
         project_id: int,
         query: str,
         top_k: int = 5,
-        min_similarity: float = 0.25,
+        min_similarity: Optional[float] = None,
     ) -> List[RetrievedChunk]:
         """
         Embed the user query and perform scoped Cosine similarity search in PostgreSQL.
@@ -74,9 +74,10 @@ class RagRetriever:
         )
 
         # 3. Filter by similarity threshold
+        threshold = settings.RAG_MIN_SIMILARITY if min_similarity is None else min_similarity
         retrieved: List[RetrievedChunk] = []
         for chunk, score in scored_chunks:
-            if score >= min_similarity:
+            if score >= threshold:
                 retrieved.append(
                     RetrievedChunk(
                         chunk_id=chunk.id,
@@ -114,7 +115,7 @@ class RagRetriever:
         project_id: int,
         query: str,
         top_k: int = 4,
-        min_similarity: float = 0.2,
+        min_similarity: Optional[float] = None,
     ) -> RagQueryResponse:
         """
         End-to-End RAG flow (Phase 6, Step 6.3):
@@ -152,25 +153,23 @@ class RagRetriever:
             for c in chunks
         ]
 
-        # Call local LLM or fallback grounded synthesis
-        context_block = self.format_context_for_prompt(chunks)
-        llm_answer = self._call_ollama_grounded_answer(query, context_block)
-
-        if not llm_answer:
-            # Fallback grounded answer synthesis
+        llm_answer = self._call_ollama_grounded_answer(query, self.format_context_for_prompt(chunks))
+        if llm_answer:
+            answer = llm_answer
+        else:
             top = citations[0]
-            header = top.format_citation_header()
-            llm_answer = (
-                f"Căn cứ trực tiếp theo tài liệu đồ án {header}: {top.text.strip()}\n\n"
-                f"Các tài liệu tham chiếu bổ sung liên quan gồm {len(citations)} đoạn trích xuất xứ rõ ràng trong hệ thống."
+            answer = (
+                "Mô hình AI chưa trả lời được lúc này. Dưới đây là đoạn tài liệu khớp nhất, "
+                f"không phải câu trả lời do AI viết.\n\n{top.format_citation_header()} {top.text.strip()}"
             )
 
         return RagQueryResponse(
             project_id=project_id,
             query=query,
-            answer=llm_answer,
+            answer=answer,
             citations=citations,
             has_evidence=True,
+            answered_by_llm=bool(llm_answer),
         )
 
     def _call_ollama_grounded_answer(self, query: str, context: str) -> Optional[str]:
@@ -193,7 +192,8 @@ class RagRetriever:
                             {"role": "user", "content": user_prompt},
                         ],
                         "stream": False,
-                        "options": {"temperature": 0.2, "num_predict": 450},
+                        "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+                        "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 450},
                     },
                 )
                 if res.status_code == 200:
@@ -202,7 +202,7 @@ class RagRetriever:
                     if content:
                         return content
         except Exception as e:
-            logger.debug(f"Ollama RAG answer call failed or timed out: {e}")
+            logger.warning(f"Ollama RAG answer call failed or timed out: {e}")
             return None
 
         return None

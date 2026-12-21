@@ -1,5 +1,6 @@
+import logging
+import math
 import os
-import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -17,11 +18,15 @@ from app.schemas.evaluation import AnswerEvaluationResponse
 from app.repositories.session_repo import session_repo
 from app.repositories.question_repo import question_repo
 from app.repositories.project_repo import project_repo
-from app.repositories.answer_repo import answer_repo
+from app.repositories.answer_repo import AnswerBusyError, answer_repo
 from app.repositories.evaluation_repo import evaluation_repo
 from app.services.answer_processing_pipeline import answer_processing_pipeline
 from app.services.evaluation_service import EvaluationUnavailableError, evaluation_service
-from app.services.audio_privacy_service import audio_privacy_service
+from app.services.ai_worker_lock import AIBusyError, INTERACTIVE_WAIT_SECONDS, ai_slot
+from app.services.audio_privacy_service import AudioInUseError, audio_privacy_service
+from app.services.background_worker import background_worker
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["answers"])
 
@@ -35,6 +40,20 @@ ALLOWED_AUDIO_MIMES = {
     "audio/mp4",
     "audio/mpeg",
 }
+
+
+_ACTIVE_STATUSES = ("queued", "transcribing", "evaluating")
+_BUSY_ANSWER_DETAIL = "Câu trả lời này đang được xử lý. Vui lòng đợi hoàn tất rồi thử lại."
+
+
+def _require_open_session(db: Session, session_id: int) -> None:
+    """Answers may only be added while the session is still in progress."""
+    session_obj = session_repo.get_by_id(db, session_id)
+    if session_obj is not None and session_obj.status != "in_progress":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Phiên luyện tập đã kết thúc nên không nhận thêm câu trả lời. Hãy mở lại phiên trước khi thu âm.",
+        )
 
 
 def _require_question_access(
@@ -114,6 +133,16 @@ def submit_question_audio_answer(
         forbidden_detail="Bạn không có quyền nộp câu trả lời cho phiên luyện tập này.",
     )
 
+    _require_open_session(db, session_id)
+    existing = answer_repo.get_by_question_id(db, question_id)
+    if existing is not None and existing.processing_status in ("transcribing", "evaluating"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_BUSY_ANSWER_DETAIL)
+
+    if duration_seconds is not None and not (
+        math.isfinite(duration_seconds) and duration_seconds >= 0
+    ):
+        duration_seconds = None
+
     # 4. Validate audio file type and size
     raw_mime = (file.content_type or "audio/webm").split(";")[0].strip().lower()
     if raw_mime not in ALLOWED_AUDIO_MIMES:
@@ -138,36 +167,68 @@ def submit_question_audio_answer(
     filename = f"q_{question_id}_{uuid.uuid4().hex[:10]}{ext}"
     filepath = target_dir / filename
 
+    max_bytes = settings.MAX_AUDIO_SIZE_MB * 1024 * 1024
+    file_size = 0
     try:
         with open(filepath, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    except Exception as e:
+            while block := file.file.read(65536):
+                file_size += len(block)
+                if file_size > max_bytes:
+                    break
+                buffer.write(block)
+    except OSError as e:
+        logger.error("Could not store the recording of question #%s: %s", question_id, e)
+        filepath.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Không thể lưu trữ tệp âm thanh trên máy chủ: {str(e)}",
+            detail="Không thể lưu trữ tệp âm thanh trên máy chủ.",
+        ) from e
+
+    if file_size > max_bytes:
+        filepath.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Tệp ghi âm vượt quá giới hạn {settings.MAX_AUDIO_SIZE_MB}MB cho một câu trả lời.",
         )
 
     # Minimum size verification (at least 100 bytes to prevent empty audio blobs)
-    file_size = filepath.stat().st_size
     if file_size < 100:
-        if filepath.exists():
-            filepath.unlink(missing_ok=True)
+        filepath.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Tệp âm thanh quá ngắn hoặc không chứa dữ liệu ghi âm hợp lệ.",
         )
 
     # 6. Save or update Answer record in database
-    answer = answer_repo.create_or_update(
-        db=db,
-        question_id=question_id,
-        audio_path=str(filepath),
-        audio_mime_type=raw_mime,
-        duration_seconds=duration_seconds,
-    )
+    try:
+        answer, replaced_audio_path = answer_repo.save_recording(
+            db=db,
+            question_id=question_id,
+            audio_path=str(filepath),
+            audio_mime_type=raw_mime,
+            duration_seconds=duration_seconds,
+        )
+    except AnswerBusyError as e:
+        filepath.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=_BUSY_ANSWER_DETAIL
+        ) from e
+    except Exception:
+        db.rollback()
+        filepath.unlink(missing_ok=True)
+        raise
+
+    # The replaced recording is no longer reachable from the app, so it must not stay on disk.
+    if replaced_audio_path:
+        try:
+            Path(replaced_audio_path).unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Could not delete the replaced recording of answer #%s: %s", answer.id, e)
 
     # 7. Enqueue asynchronous STT & speech analytics pipeline
-    background_tasks.add_task(answer_processing_pipeline.process_answer, answer.id)
+    background_tasks.add_task(
+        background_worker.submit, answer_processing_pipeline.process_answer, answer.id
+    )
 
     return AnswerSubmitResponse(
         id=answer.id,
@@ -362,10 +423,13 @@ def reevaluate_question_answer(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Câu trả lời chưa có transcript để thực hiện chấm điểm lại.",
         )
+    if answer.processing_status in _ACTIVE_STATUSES:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_BUSY_ANSWER_DETAIL)
 
     try:
-        evaluation = evaluation_service.evaluate_answer(db=db, answer_id=answer.id)
-    except EvaluationUnavailableError as e:
+        with ai_slot(timeout=INTERACTIVE_WAIT_SECONDS):
+            evaluation = evaluation_service.evaluate_answer(db=db, answer_id=answer.id)
+    except (AIBusyError, EvaluationUnavailableError) as e:
         # The previous evaluation, if any, is left untouched.
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
 
@@ -373,6 +437,79 @@ def reevaluate_question_answer(
         error_fields = {k: v for k, v in (answer.error_fields or {}).items() if k != "error"}
         answer_repo.update_processing_status(db, answer, status="completed", error_fields=error_fields)
     return AnswerEvaluationResponse.model_validate(evaluation)
+
+
+@router.post(
+    "/sessions/{session_id}/questions/{question_id}/answer/retry",
+    response_model=AnswerSubmitResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Xử lý lại câu trả lời bị lỗi từ bản ghi âm hoặc transcript đã lưu",
+)
+def retry_question_answer(
+    session_id: int,
+    question_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AnswerSubmitResponse:
+    """
+    Đưa câu trả lời bị lỗi vào lại hàng đợi. Nếu đã có transcript thì chỉ chấm điểm lại,
+    ngược lại nhận dạng giọng nói lại từ bản ghi âm còn lưu.
+    """
+    _require_question_access(
+        db,
+        current_user,
+        session_id,
+        question_id,
+        allow_supervisor=False,
+        forbidden_detail="Bạn không có quyền xử lý lại câu trả lời này.",
+    )
+    answer = answer_repo.get_by_question_id(db, question_id)
+    if not answer:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Câu hỏi #{question_id} chưa có câu trả lời nào được nộp.",
+        )
+    if answer.processing_status != "failed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Chỉ xử lý lại được câu trả lời đang ở trạng thái lỗi.",
+        )
+
+    has_audio = (
+        answer.audio_status == "active"
+        and bool(answer.audio_path)
+        and os.path.exists(answer.audio_path)
+    )
+    # Without speech metrics the recording is processed again while it exists; when it is gone,
+    # the content can still be scored from the transcript alone.
+    has_metrics = bool((answer.error_fields or {}).get("speech_metrics"))
+    has_transcript = bool(answer.transcript) and (has_metrics or not has_audio)
+    if not has_transcript and not has_audio:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không còn bản ghi âm hoặc transcript để xử lý lại. Vui lòng thu âm lại.",
+        )
+
+    if not answer_repo.requeue_failed(db, answer, reuse_transcript=has_transcript):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_BUSY_ANSWER_DETAIL)
+    background_tasks.add_task(
+        background_worker.submit, answer_processing_pipeline.process_answer, answer.id
+    )
+    return AnswerSubmitResponse(
+        id=answer.id,
+        question_id=answer.question_id,
+        audio_mime_type=answer.audio_mime_type,
+        duration_seconds=answer.duration_seconds,
+        processing_status=answer.processing_status,
+        audio_status=answer.audio_status,
+        created_at=answer.created_at,
+        message=(
+            "Đã xếp hàng chấm điểm lại từ transcript đã lưu."
+            if has_transcript
+            else "Đã xếp hàng xử lý lại từ bản ghi âm đã lưu."
+        ),
+    )
 
 
 @router.post(
@@ -405,7 +542,10 @@ def purge_question_audio(
             detail=f"Câu hỏi #{question_id} chưa có câu trả lời nào.",
         )
 
-    success = audio_privacy_service.purge_single_answer_audio(db, answer)
+    try:
+        success = audio_privacy_service.purge_single_answer_audio(db, answer)
+    except AudioInUseError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e)) from e
     if not success:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

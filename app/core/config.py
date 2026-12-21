@@ -25,7 +25,10 @@ class Settings(BaseSettings):
 
     PROJECT_NAME: str = "ThesisAI Backend"
     API_V1_STR: str = "/api"
-    DEBUG: bool = True
+    # Also turns on the API documentation pages, so keep it off on a public server.
+    DEBUG: bool = False
+    # Writes every SQL statement with its data to the log.
+    SQL_ECHO: bool = False
     PORT: int = 8000
     HOST: str = "0.0.0.0"
 
@@ -57,6 +60,9 @@ class Settings(BaseSettings):
             )
         return key
 
+    # Code a lecturer must enter to register. Empty: lecturers cannot register.
+    LECTURER_INVITE_CODE: str = ""
+
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]
     CORS_ORIGIN_REGEX: str = ""
@@ -77,6 +83,14 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     LLM_MODEL: str = "qwen2.5:3b"
     EMBEDDING_MODEL: str = "bge-m3"
+    # How long Ollama keeps a model in memory after a call, so the next one skips loading it.
+    OLLAMA_KEEP_ALIVE: str = "15m"
+    # Tests only: replace a missing embedding model with hash vectors that carry no meaning.
+    ALLOW_FAKE_EMBEDDINGS: bool = False
+
+    # Cosine similarity below which a passage does not count as evidence. Measured with bge-m3 on
+    # one thesis: on-topic questions score 0.63-0.71, unrelated ones about 0.43.
+    RAG_MIN_SIMILARITY: float = 0.5
     WHISPER_MODEL: str = "large-v3-turbo"
 
     # Storage paths & Data Lifecycle (Privacy-First)

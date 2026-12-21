@@ -24,6 +24,9 @@ class DocumentChunk(Base):
     # pgvector embedding: 1024 dimensions for bge-m3 / multilingual-e5-base
     embedding = mapped_column(Vector(1024), nullable=True)
 
+    # Model that produced the vector; NULL for chunks indexed before this was recorded
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
     # RAG Anti-Stale Guard: Only query chunks of currently active document versions
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
 
@@ -32,6 +35,13 @@ class DocumentChunk(Base):
     # Relationships
     document = relationship("Document", back_populates="chunks")
     project = relationship("ThesisProject", back_populates="chunks")
+
+    @property
+    def location_label(self) -> str:
+        """Where the passage comes from. DOCX files have no fixed page numbers."""
+        if self.page_number:
+            return f"Trang {self.page_number}"
+        return f"Mục: {self.section_title}" if self.section_title else "Tài liệu"
 
     def __repr__(self) -> str:
         return f"<DocumentChunk id={self.id} doc_id={self.document_id} page={self.page_number} active={self.is_active}>"

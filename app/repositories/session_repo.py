@@ -125,6 +125,8 @@ class SessionRepository:
         session.status = status
         if status in ("completed", "partial_failed", "cancelled"):
             session.ended_at = datetime.utcnow()
+        elif status == "in_progress":
+            session.ended_at = None
         db.commit()
         db.refresh(session)
         return session

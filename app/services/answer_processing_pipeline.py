@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
@@ -14,9 +14,12 @@ from app.repositories.knowledge_profile_repo import knowledge_profile_repo
 from app.services.ai_worker_lock import AI_WORKER_LOCK
 from app.services.stt_service import stt_service
 from app.services.audio_analysis_service import audio_analysis_service
-from app.services.evaluation_service import evaluation_service
+from app.services.evaluation_service import EvaluationUnavailableError, evaluation_service
 
 logger = logging.getLogger(__name__)
+
+AUDIO_MISSING_MESSAGE = "Bản ghi âm đã bị xoá trước khi được xử lý. Vui lòng thu âm lại."
+PROCESSING_FAILED_MESSAGE = "Lỗi máy chủ khi xử lý câu trả lời. Vui lòng bấm Thử lại."
 
 
 class AnswerProcessingPipeline:
@@ -103,7 +106,12 @@ class AnswerProcessingPipeline:
                     parts.append(f"Bảo vệ đồ án '{title}'.")
 
                 profile = knowledge_profile_repo.get_by_project_id(db, project.id)
-                if profile and isinstance(profile.profile_json, dict):
+                # Template content is not about this thesis, so it must not steer the transcription.
+                if (
+                    profile
+                    and isinstance(profile.profile_json, dict)
+                    and profile.profile_json.get("source") == "llm"
+                ):
                     methods = profile.profile_json.get("methodology_and_tech") or []
                     if methods:
                         methods_snippet = "; ".join(str(m).strip() for m in methods[:3])[:180]
@@ -149,12 +157,33 @@ class AnswerProcessingPipeline:
                 logger.error(f"Answer #{answer_id} not found. Aborting processing pipeline.")
                 return
 
-            if answer.audio_status != "active" or not answer.audio_path:
+            if answer.processing_status == "completed":
+                # Queued twice (re-recorded while waiting); the first run already used the new audio.
+                logger.info(f"Answer #{answer_id} is already processed. Skipping.")
+                return
+
+            # Set by the retry route when only the scoring step has to run again.
+            retry_fields = dict(answer.error_fields or {})
+            reuse_transcript = (
+                bool(retry_fields.pop("reuse_transcript", False)) and answer.transcript is not None
+            )
+
+            if not reuse_transcript and (answer.audio_status != "active" or not answer.audio_path):
                 logger.warning(f"Answer #{answer_id} audio is not active or file path is missing.")
+                answer_repo.update_processing_status(
+                    db,
+                    answer,
+                    status="failed",
+                    error_fields={**retry_fields, "error": AUDIO_MISSING_MESSAGE},
+                )
                 return
 
             question = question_repo.get_by_id(db, answer.question_id)
             session_id = question.session_id if question else None
+
+            if reuse_transcript:
+                self._evaluate(db, answer, session_id, retry_fields)
+                return
 
             # Step 1: Mark as transcribing & start STT job
             answer_repo.update_processing_status(db, answer, status="transcribing")
@@ -198,33 +227,22 @@ class AnswerProcessingPipeline:
             self._finish_job(db, active_job, status="succeeded")
             active_job = None
 
-            # Step 4: Advance status to 'evaluating' & start Evaluation job
-            answer_repo.update_processing_status(db, answer, status="evaluating", error_fields=existing_fields)
-            logger.info(
-                f"Answer #{answer_id} status updated to 'evaluating' "
-                f"(WPM: {speech_metrics.get('speaking_rate_wpm')}). Executing LLM Rubric Evaluation..."
-            )
-            active_job = self._start_job(db, session_id, answer.id, "evaluation")
-
-            # Step 5: Execute LLM Rubric Evaluation Engine
-            eval_record = evaluation_service.evaluate_answer(db=db, answer_id=answer.id)
-            self._finish_job(db, active_job, status="succeeded")
-            active_job = None
-
-            # Step 6: Mark answer processing status as 'completed'
-            answer_repo.update_processing_status(db, answer, status="completed", error_fields=existing_fields)
-            logger.info(
-                f"Answer #{answer_id} processing pipeline completed successfully! "
-                f"Score: {eval_record.overall_score}/10 (Content: {eval_record.content_score}, Delivery: {eval_record.delivery_score})."
-            )
+            # Step 4: LLM rubric evaluation
+            self._evaluate(db, answer, session_id, existing_fields)
 
         except Exception as e:
             logger.error(f"Error in processing pipeline for Answer #{answer_id}: {e}", exc_info=True)
+            db.rollback()
             self._finish_job(db, active_job, status="failed", error_code=type(e).__name__)
             if answer:
                 try:
                     existing_fields = dict(answer.error_fields or {})
-                    existing_fields["error"] = str(e)
+                    # Only messages written for the user are shown; others may contain server paths.
+                    existing_fields["error"] = (
+                        str(e)
+                        if isinstance(e, (EvaluationUnavailableError, ValueError))
+                        else PROCESSING_FAILED_MESSAGE
+                    )
                     answer_repo.update_processing_status(
                         db,
                         answer,
@@ -236,6 +254,31 @@ class AnswerProcessingPipeline:
         finally:
             if is_internal_session:
                 db.close()
+
+    def _evaluate(
+        self,
+        db: Session,
+        answer: Answer,
+        session_id: Optional[int],
+        fields: Dict[str, Any],
+    ) -> None:
+        """Score the stored transcript and mark the answer as completed."""
+        fields.pop("error", None)
+        answer_repo.update_processing_status(db, answer, status="evaluating", error_fields=fields)
+        job = self._start_job(db, session_id, answer.id, "evaluation")
+        try:
+            eval_record = evaluation_service.evaluate_answer(db=db, answer_id=answer.id)
+        except Exception as e:
+            db.rollback()
+            self._finish_job(db, job, status="failed", error_code=type(e).__name__)
+            raise
+        self._finish_job(db, job, status="succeeded")
+        answer_repo.update_processing_status(db, answer, status="completed", error_fields=fields)
+        logger.info(
+            f"Answer #{answer.id} processing pipeline completed successfully! "
+            f"Score: {eval_record.overall_score}/10 "
+            f"(Content: {eval_record.content_score}, Delivery: {eval_record.delivery_score})."
+        )
 
 
 # Global pipeline instance

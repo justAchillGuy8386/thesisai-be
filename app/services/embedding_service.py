@@ -9,17 +9,29 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+class EmbeddingUnavailableError(RuntimeError):
+    """Ollama did not return usable vectors."""
+
+    def __init__(self, model: str):
+        super().__init__(
+            f"Không tạo được vector ngữ nghĩa vì mô hình {model} trên Ollama không phản hồi. "
+            "Vui lòng thử lại sau."
+        )
+
+
 class EmbeddingService:
     """
-    Embedding Service supporting local Ollama (bge-m3 / 1024-dim)
-    with automatic batching and fallback for offline/test environments.
+    Embedding Service using local Ollama (bge-m3 / 1024-dim) with automatic batching.
+
+    Raises EmbeddingUnavailableError when Ollama cannot answer. Hash vectors would be accepted by
+    the database but match nothing, so they are only produced when ALLOW_FAKE_EMBEDDINGS is set.
     """
 
     def __init__(
         self,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 120.0,
     ):
         self.base_url = (base_url or settings.OLLAMA_BASE_URL).rstrip("/")
         self.model = model or settings.EMBEDDING_MODEL
@@ -28,8 +40,7 @@ class EmbeddingService:
 
     def _fallback_embedding(self, text: str) -> List[float]:
         """
-        Deterministic unit vector generator (1024 dimensions) for test/offline environments
-        when Ollama model is not yet pulled or temporarily unreachable.
+        Deterministic unit vector generator (1024 dimensions) for tests without Ollama.
         Uses token feature hashing so that overlapping vocabulary produces genuine cosine similarity.
         """
         import re
@@ -74,7 +85,7 @@ class EmbeddingService:
     ) -> List[List[float]]:
         """
         Generate embedding vectors for a list of strings in batches.
-        Uses Ollama /api/embed if available, otherwise falls back gracefully.
+        Raises EmbeddingUnavailableError if any batch fails.
         """
         if not texts:
             return []
@@ -87,13 +98,10 @@ class EmbeddingService:
 
             if batch_embeddings and len(batch_embeddings) == len(batch):
                 all_embeddings.extend(batch_embeddings)
+            elif settings.ALLOW_FAKE_EMBEDDINGS:
+                all_embeddings.extend(self._fallback_embedding(txt) for txt in batch)
             else:
-                # Fallback to local generator for each text in batch
-                logger.warning(
-                    f"Ollama embedding unavailable for batch {i//batch_size}. Using local vector generator."
-                )
-                for txt in batch:
-                    all_embeddings.append(self._fallback_embedding(txt))
+                raise EmbeddingUnavailableError(self.model)
 
         return all_embeddings
 
@@ -107,6 +115,7 @@ class EmbeddingService:
                     json={
                         "model": self.model,
                         "input": texts,
+                        "keep_alive": settings.OLLAMA_KEEP_ALIVE,
                     },
                 )
                 if res.status_code == 200:
@@ -133,7 +142,7 @@ class EmbeddingService:
                             return [emb]
 
         except Exception as e:
-            logger.debug(f"Ollama call failed ({e}). Reverting to fallback.")
+            logger.warning(f"Ollama embedding call failed: {e}")
             return None
 
         return None

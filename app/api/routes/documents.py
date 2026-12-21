@@ -6,6 +6,7 @@ from app.db.session import get_db
 from app.models.user import User
 from app.api.deps import get_current_user, require_student
 from app.schemas.document import DocumentResponse, DocumentListResponse
+from app.services.background_worker import background_worker
 from app.services.document_service import document_service
 
 router = APIRouter(prefix="/projects/{project_id}/documents", tags=["documents"])
@@ -37,7 +38,9 @@ def upload_document(
     )
 
     # Queue background task for extraction and chunking
-    background_tasks.add_task(document_service.process_document_pipeline, document.id)
+    background_tasks.add_task(
+        background_worker.submit, document_service.process_document_pipeline, document.id
+    )
 
     return document
 
@@ -103,11 +106,43 @@ def delete_document(
     """
     Xóa tài liệu và tệp tin lưu trữ tương ứng khỏi hệ thống.
     """
-    document_service.delete_document(
+    restored = document_service.delete_document(
         db=db,
         project_id=project_id,
         document_id=document_id,
         current_user=current_student,
     )
-    return {"message": "Đã xóa tài liệu thành công"}
+    message = "Đã xóa tài liệu thành công"
+    if restored is not None:
+        message += f". Phiên bản v{restored.version} đã được dùng lại."
+    return {
+        "message": message,
+        "restored_document_id": restored.id if restored is not None else None,
+    }
+
+
+@router.post(
+    "/{document_id}/reprocess",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Xử lý lại tài liệu bị lỗi hoặc cần lập chỉ mục lại",
+)
+def reprocess_document(
+    project_id: int,
+    document_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_student: User = Depends(require_student),
+) -> DocumentResponse:
+    """Đưa tài liệu vào lại hàng đợi bóc tách và lập chỉ mục. Dữ liệu cũ vẫn dùng được cho tới khi xong."""
+    document = document_service.requeue_document(
+        db=db,
+        project_id=project_id,
+        document_id=document_id,
+        current_user=current_student,
+    )
+    background_tasks.add_task(
+        background_worker.submit, document_service.process_document_pipeline, document.id
+    )
+    return document
 

@@ -267,7 +267,10 @@ def test_rag_retrieval_and_scoping():
             embeddings=v2_embeddings,
         )
         # Deactivate old chunks
-        chunk_repo.deactivate_older_chunks(db, project_id=p1.id, active_document_id=d1_v2.id)
+        db.query(DocumentChunk).filter(
+            DocumentChunk.project_id == p1.id, DocumentChunk.document_id != d1_v2.id
+        ).update({DocumentChunk.is_active: False})
+        db.commit()
 
         # Retrieval should now return only v2 chunks
         post_update_results = rag_retriever.retrieve(
