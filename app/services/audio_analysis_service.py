@@ -32,8 +32,12 @@ class AudioAnalysisService:
         try:
             import librosa
 
-            # Load audio file (downsample to 16kHz mono for speech efficiency)
-            y, sr = librosa.load(audio_path, sr=16000, mono=True)
+            # 16kHz mono. Browsers record WebM/Opus, which librosa.load cannot open, so decode
+            # with the same PyAV-based decoder that faster-whisper uses for transcription.
+            from faster_whisper.audio import decode_audio
+
+            sr = 16000
+            y = decode_audio(audio_path, sampling_rate=sr)
             total_duration = round(float(librosa.get_duration(y=y, sr=sr)), 2)
 
             if total_duration < 0.5:
@@ -110,7 +114,8 @@ class AudioAnalysisService:
 
         except Exception as e:
             logger.error(f"Error analyzing audio for '{audio_path}': {e}", exc_info=True)
-            return self._empty_analysis(0.0, error=str(e))
+            # str(e) contains the server file path, and this dict is returned by the API.
+            return self._empty_analysis(0.0, error="audio_analysis_failed")
 
     def _calculate_fluency_index(
         self,
@@ -118,10 +123,10 @@ class AudioAnalysisService:
         silence_ratio: float,
         hesitation_count: int,
         wpm: float,
-    ) -> float:
+    ) -> Optional[float]:
         """Calculate an objective delivery score from 0.0 to 10.0 based on physical rhythm."""
         if total_duration < 3.0 or wpm == 0:
-            return 5.0
+            return None  # too little speech to judge
 
         score = 8.5  # Base healthy delivery score
 
@@ -148,17 +153,18 @@ class AudioAnalysisService:
         return round(float(max(1.0, min(10.0, score))), 1)
 
     def _empty_analysis(self, duration: float, error: Optional[str] = None) -> Dict[str, Any]:
+        """Nothing was measured: report None rather than numbers that look like measurements."""
         return {
             "total_duration_seconds": duration,
-            "voiced_duration_seconds": 0.0,
-            "silence_duration_seconds": duration,
-            "silence_ratio": 1.0,
-            "total_words": 0,
-            "speaking_rate_wpm": 0.0,
+            "voiced_duration_seconds": None,
+            "silence_duration_seconds": None,
+            "silence_ratio": None,
+            "total_words": None,
+            "speaking_rate_wpm": None,
             "pace_assessment": "Chưa có dữ liệu phân tích âm thanh",
-            "hesitation_pauses_count": 0,
-            "average_pause_seconds": 0.0,
-            "fluency_score": 5.0,
+            "hesitation_pauses_count": None,
+            "average_pause_seconds": None,
+            "fluency_score": None,
             "error": error,
             "ethical_disclaimer": "Chỉ số được đo đạc khách quan theo tín hiệu vật lý âm thanh (tốc độ, độ dừng); không phán đoán cảm xúc hay sự tự tin.",
         }

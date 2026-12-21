@@ -64,7 +64,7 @@ class AnswerRepository:
         error_fields: Optional[Dict[str, Any]] = None,
     ) -> Answer:
         answer.processing_status = status
-        if error_fields:
+        if error_fields is not None:
             answer.error_fields = error_fields
         answer.updated_at = datetime.utcnow()
         db.commit()

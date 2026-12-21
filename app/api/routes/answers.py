@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import get_db
+from app.models.question import Question
 from app.models.user import User
 from app.api.deps import get_current_user, require_admin
 from app.schemas.answer import AnswerSubmitResponse, AnswerDetailResponse
@@ -19,7 +20,7 @@ from app.repositories.project_repo import project_repo
 from app.repositories.answer_repo import answer_repo
 from app.repositories.evaluation_repo import evaluation_repo
 from app.services.answer_processing_pipeline import answer_processing_pipeline
-from app.services.evaluation_service import evaluation_service
+from app.services.evaluation_service import EvaluationUnavailableError, evaluation_service
 from app.services.audio_privacy_service import audio_privacy_service
 
 router = APIRouter(tags=["answers"])
@@ -34,6 +35,54 @@ ALLOWED_AUDIO_MIMES = {
     "audio/mp4",
     "audio/mpeg",
 }
+
+
+def _require_question_access(
+    db: Session,
+    current_user: User,
+    session_id: int,
+    question_id: int,
+    *,
+    allow_supervisor: bool,
+    forbidden_detail: str,
+) -> Question:
+    """
+    Single authorization gate for every /sessions/{session_id}/questions/{question_id}/... route.
+
+    Checks the caller's rights on the session AND that the question belongs to that session.
+    Without the second check a student could pair their own session_id with someone else's
+    question_id and read, re-score or delete that student's answer.
+    """
+    session_obj = session_repo.get_by_id(db, session_id)
+    if not session_obj:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
+        )
+
+    project = project_repo.get_by_id(db, session_obj.project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Đề tài không tồn tại.",
+        )
+
+    allowed = project.student_id == current_user.id or current_user.role == "admin"
+    if allow_supervisor and project.supervisor_id == current_user.id:
+        allowed = True
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=forbidden_detail,
+        )
+
+    question = question_repo.get_by_id(db, question_id)
+    if not question or question.session_id != session_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Câu hỏi #{question_id} không thuộc phiên luyện tập #{session_id}.",
+        )
+    return question
 
 
 @router.post(
@@ -56,37 +105,14 @@ def submit_question_audio_answer(
     lưu file an toàn trên ổ đĩa cục bộ, tạo/cập nhật record Answer với trạng thái 'queued',
     và phản hồi HTTP 200 ngay lập tức mà không bắt sinh viên chờ đợi STT hay LLM.
     """
-    # 1. Verify session exists
-    session_obj = session_repo.get_by_id(db, session_id)
-    if not session_obj:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
-        )
-
-    # 2. Verify project ownership
-    project = project_repo.get_by_id(db, session_obj.project_id)
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Đề tài không tồn tại.",
-        )
-
-    is_owner = project.student_id == current_user.id
-    is_admin = current_user.role == "admin"
-    if not (is_owner or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn không có quyền nộp câu trả lời cho phiên luyện tập này.",
-        )
-
-    # 3. Verify question belongs to session
-    question = question_repo.get_by_id(db, question_id)
-    if not question or question.session_id != session_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Câu hỏi #{question_id} không thuộc phiên luyện tập #{session_id}.",
-        )
+    _require_question_access(
+        db,
+        current_user,
+        session_id,
+        question_id,
+        allow_supervisor=False,
+        forbidden_detail="Bạn không có quyền nộp câu trả lời cho phiên luyện tập này.",
+    )
 
     # 4. Validate audio file type and size
     raw_mime = (file.content_type or "audio/webm").split(";")[0].strip().lower()
@@ -171,28 +197,14 @@ def get_question_answer_detail(
     Truy vấn trạng thái xử lý (queued, transcribing, evaluating, completed)
     và nội dung văn bản transcript của câu trả lời.
     """
-    session_obj = session_repo.get_by_id(db, session_id)
-    if not session_obj:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
-        )
-
-    project = project_repo.get_by_id(db, session_obj.project_id)
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Đề tài không tồn tại.",
-        )
-
-    is_owner = project.student_id == current_user.id
-    is_supervisor = project.supervisor_id == current_user.id
-    is_admin = current_user.role == "admin"
-    if not (is_owner or is_supervisor or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn không có quyền xem câu trả lời của phiên này.",
-        )
+    _require_question_access(
+        db,
+        current_user,
+        session_id,
+        question_id,
+        allow_supervisor=True,
+        forbidden_detail="Bạn không có quyền xem câu trả lời của phiên này.",
+    )
 
     answer = answer_repo.get_by_question_id(db, question_id)
     if not answer:
@@ -240,6 +252,21 @@ def stream_answer_audio(
             detail="Không tìm thấy bản ghi âm câu trả lời.",
         )
 
+    question = question_repo.get_by_id(db, answer.question_id)
+    if not question:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy bản ghi âm câu trả lời.",
+        )
+    _require_question_access(
+        db,
+        current_user,
+        question.session_id,
+        question.id,
+        allow_supervisor=True,
+        forbidden_detail="Bạn không có quyền nghe bản ghi âm này.",
+    )
+
     if answer.audio_status != "active":
         raise HTTPException(
             status_code=status.HTTP_410_GONE,
@@ -251,22 +278,6 @@ def stream_answer_audio(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Tệp âm thanh vật lý không tồn tại trên ổ lưu trữ máy chủ.",
         )
-
-    # Permission check via question -> session -> project
-    question = question_repo.get_by_id(db, answer.question_id)
-    if question:
-        session_obj = session_repo.get_by_id(db, question.session_id)
-        if session_obj:
-            project = project_repo.get_by_id(db, session_obj.project_id)
-            if project:
-                is_owner = project.student_id == current_user.id
-                is_supervisor = project.supervisor_id == current_user.id
-                is_admin = current_user.role == "admin"
-                if not (is_owner or is_supervisor or is_admin):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Bạn không có quyền nghe bản ghi âm này.",
-                    )
 
     return FileResponse(
         path=answer.audio_path,
@@ -290,28 +301,14 @@ def get_question_answer_evaluation(
     Truy vấn điểm số đa chiều (Content 80% + Delivery 20%),
     các tiêu chí rubric thành phần, điểm mạnh, điểm yếu, và câu trả lời mẫu.
     """
-    session_obj = session_repo.get_by_id(db, session_id)
-    if not session_obj:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
-        )
-
-    project = project_repo.get_by_id(db, session_obj.project_id)
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Đề tài không tồn tại.",
-        )
-
-    is_owner = project.student_id == current_user.id
-    is_supervisor = project.supervisor_id == current_user.id
-    is_admin = current_user.role == "admin"
-    if not (is_owner or is_supervisor or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn không có quyền xem kết quả đánh giá của câu trả lời này.",
-        )
+    _require_question_access(
+        db,
+        current_user,
+        session_id,
+        question_id,
+        allow_supervisor=True,
+        forbidden_detail="Bạn không có quyền xem kết quả đánh giá của câu trả lời này.",
+    )
 
     answer = answer_repo.get_by_question_id(db, question_id)
     if not answer:
@@ -350,28 +347,14 @@ def reevaluate_question_answer(
     """
     Cho phép sinh viên hoặc giảng viên yêu cầu chấm điểm lại dựa trên transcript đã có.
     """
-    session_obj = session_repo.get_by_id(db, session_id)
-    if not session_obj:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
-        )
-
-    project = project_repo.get_by_id(db, session_obj.project_id)
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Đề tài không tồn tại.",
-        )
-
-    is_owner = project.student_id == current_user.id
-    is_supervisor = project.supervisor_id == current_user.id
-    is_admin = current_user.role == "admin"
-    if not (is_owner or is_supervisor or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn không có quyền thực hiện thao tác này.",
-        )
+    _require_question_access(
+        db,
+        current_user,
+        session_id,
+        question_id,
+        allow_supervisor=True,
+        forbidden_detail="Bạn không có quyền thực hiện thao tác này.",
+    )
 
     answer = answer_repo.get_by_question_id(db, question_id)
     if not answer or not answer.transcript:
@@ -380,7 +363,15 @@ def reevaluate_question_answer(
             detail="Câu trả lời chưa có transcript để thực hiện chấm điểm lại.",
         )
 
-    evaluation = evaluation_service.evaluate_answer(db=db, answer_id=answer.id)
+    try:
+        evaluation = evaluation_service.evaluate_answer(db=db, answer_id=answer.id)
+    except EvaluationUnavailableError as e:
+        # The previous evaluation, if any, is left untouched.
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)) from e
+
+    if answer.processing_status == "failed":
+        error_fields = {k: v for k, v in (answer.error_fields or {}).items() if k != "error"}
+        answer_repo.update_processing_status(db, answer, status="completed", error_fields=error_fields)
     return AnswerEvaluationResponse.model_validate(evaluation)
 
 
@@ -398,27 +389,14 @@ def purge_question_audio(
     Xóa vĩnh viễn tệp âm thanh giọng nói trên máy chủ ngay lập tức,
     nhưng giữ nguyên văn bản transcript và kết quả đánh giá để sinh viên ôn luyện.
     """
-    session_obj = session_repo.get_by_id(db, session_id)
-    if not session_obj:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Phiên luyện tập #{session_id} không tồn tại.",
-        )
-
-    project = project_repo.get_by_id(db, session_obj.project_id)
-    if not project:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Đề tài không tồn tại.",
-        )
-
-    is_owner = project.student_id == current_user.id
-    is_admin = current_user.role == "admin"
-    if not (is_owner or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Chỉ chủ sở hữu câu trả lời mới có quyền yêu cầu tiêu hủy tệp âm thanh.",
-        )
+    _require_question_access(
+        db,
+        current_user,
+        session_id,
+        question_id,
+        allow_supervisor=False,
+        forbidden_detail="Chỉ chủ sở hữu câu trả lời mới có quyền yêu cầu tiêu hủy tệp âm thanh.",
+    )
 
     answer = answer_repo.get_by_question_id(db, question_id)
     if not answer:

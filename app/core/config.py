@@ -4,12 +4,23 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
 
 
+MIN_SECRET_KEY_LENGTH = 32
+
+# Keys that were committed to the public repository and must never be accepted again.
+PUBLISHED_SECRET_KEYS = frozenset(
+    {"thesisai-super-secret-key-change-in-production-2026-secure-jwt"}
+)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore",
+        validate_default=True,
+        # Keep the rejected SECRET_KEY value out of startup error logs.
+        hide_input_in_errors=True,
     )
 
     PROJECT_NAME: str = "ThesisAI Backend"
@@ -28,9 +39,23 @@ class Settings(BaseSettings):
         return False
 
     # Security & Authentication
-    SECRET_KEY: str = "thesisai-super-secret-key-change-in-production-2026-secure-jwt"
+    # No default on purpose: whoever knows this key can sign a token for any account.
+    SECRET_KEY: str = ""
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+
+    @field_validator("SECRET_KEY")
+    @classmethod
+    def require_private_secret_key(cls, v: str) -> str:
+        key = v.strip()
+        if len(key) < MIN_SECRET_KEY_LENGTH or key in PUBLISHED_SECRET_KEYS:
+            raise ValueError(
+                "SECRET_KEY chưa được đặt, quá ngắn hoặc là khoá mẫu đã công khai trên GitHub. "
+                "Tạo khoá mới bằng lệnh: "
+                'python -c "import secrets; print(secrets.token_urlsafe(48))" '
+                "rồi đặt SECRET_KEY trong file .env."
+            )
+        return key
 
     # CORS
     CORS_ORIGINS: List[str] = ["http://localhost:3000"]

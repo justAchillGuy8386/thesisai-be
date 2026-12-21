@@ -1127,7 +1127,11 @@ def get_practice_session_progress(
         if st == "failed" and isinstance(ans.error_fields, dict):
             err_msg = ans.error_fields.get("error")
 
-        score = ans.evaluation.overall_score if ans.evaluation is not None else None
+        score = (
+            ans.evaluation.overall_score
+            if ans.evaluation is not None and not ans.evaluation.is_placeholder
+            else None
+        )
 
         progress_items.append(
             QuestionProgressItem(

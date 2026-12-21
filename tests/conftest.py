@@ -12,6 +12,7 @@ Guarantees:
 """
 import contextlib
 import os
+import secrets
 import sys
 from typing import Callable, Generator, Iterable, Tuple
 
@@ -25,6 +26,10 @@ from sqlalchemy.pool import StaticPool
 BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if BACKEND_ROOT not in sys.path:
     sys.path.insert(0, BACKEND_ROOT)
+
+# Settings refuses to load without a private SECRET_KEY; tests use a throwaway one per run
+# (exported through os.environ so it is shared with subprocesses started by the startup-recovery tests).
+os.environ.setdefault("SECRET_KEY", secrets.token_urlsafe(48))
 
 # Register ALL ORM models on Base.metadata before any create_all() call.
 import app.models  # noqa: F401, E402

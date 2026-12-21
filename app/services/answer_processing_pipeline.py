@@ -6,6 +6,7 @@ from app.db.session import SessionLocal
 from app.models.answer import Answer
 from app.models.job import ProcessingJob
 from app.repositories.answer_repo import answer_repo
+from app.repositories.evaluation_repo import evaluation_repo
 from app.repositories.question_repo import question_repo
 from app.repositories.session_repo import session_repo
 from app.repositories.project_repo import project_repo
@@ -171,6 +172,8 @@ class AnswerProcessingPipeline:
             segments = stt_result.get("segments", [])
             audio_duration = stt_result.get("duration", answer.duration_seconds)
 
+            # A score from a previous recording must not be shown against this new transcript.
+            evaluation_repo.delete_by_answer_id(db, answer.id)
             answer.transcript = full_transcript
             answer.transcript_segments = segments
             if not answer.duration_seconds and audio_duration:

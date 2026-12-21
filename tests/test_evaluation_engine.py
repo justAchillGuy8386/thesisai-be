@@ -35,6 +35,8 @@ from app.services.evaluation_service import evaluation_service
 from app.services.audio_privacy_service import audio_privacy_service
 from app.services.answer_processing_pipeline import answer_processing_pipeline
 
+from tests.llm_stub import findings, stub_llm
+
 # Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
 test_engine = None
 TestingSessionLocal = None
@@ -114,9 +116,9 @@ def test_1_evaluation_repo_and_schemas():
     print("PASS: Evaluation repository and schemas verified with 100% accuracy.")
 
 
-def test_2_speech_delivery_and_heuristic_fallback():
-    """Unit Test: Delivery score calculation and heuristic fallback evaluation."""
-    print("\n--- 2. Unit Test: Speech Delivery Scoring & Heuristic Fallback ---")
+def test_2_speech_delivery_and_empty_transcript():
+    """Unit Test: Delivery score calculation and empty transcript handling."""
+    print("\n--- 2. Unit Test: Speech Delivery Scoring & Empty Transcript ---")
     db = TestingSessionLocal()
 
     # 1. Delivery score testing
@@ -129,30 +131,15 @@ def test_2_speech_delivery_and_heuristic_fallback():
     assert 9.0 <= score_ideal <= 10.0
     print(f"PASS: Delivery scoring: Ideal WPM (145) = {score_ideal}/10 | Fast WPM (220) = {score_fast}/10 | Slow WPM (75) = {score_slow}/10")
 
-    # 2. Heuristic fallback testing
-    q = Question(
-        session_id=1,
-        order_index=1,
-        question_text="Tại sao bạn chọn kiến trúc Microservices thay vì Monolith?",
-        topic_competency="Architecture",
-        expected_answer_outline="Độc lập triển khai, khả năng mở rộng từng service (scalability), cô lập lỗi (fault isolation), tuy nhiên đánh đổi độ phức tạp mạng và dữ liệu phân tán.",
-        source_chunk_ids=[],
-        recommended_seconds=120,
-    )
-    student_answer = (
-        "Em chọn Microservices vì nó giúp hệ thống mở rộng linh hoạt theo từng dịch vụ, "
-        "khi một service gặp sự cố thì các service khác vẫn hoạt động bình thường nhờ cô lập lỗi. "
-        "Tuy nhiên nhược điểm là phức tạp hơn về mặt mạng và dữ liệu phân tán."
-    )
-
-    fallback_eval = evaluation_service._heuristic_fallback_evaluation(q, student_answer)
-    assert fallback_eval["is_fallback"] is True
-    assert fallback_eval["technical_accuracy"] >= 7.0
-    assert fallback_eval["completeness"] >= 7.0
-    assert len(fallback_eval["strengths"]) >= 1
-    assert len(fallback_eval["weaknesses"]) >= 1
-    assert len(fallback_eval["suggestions"]) >= 1
-    print(f"PASS: Heuristic Fallback generated constructive feedback and scores: Tech={fallback_eval['technical_accuracy']}, Comp={fallback_eval['completeness']}")
+    # 2. Nothing measured -> no score, including old rows that stored made-up numbers with an error
+    for unmeasured in (
+        {},
+        {"speaking_rate_wpm": None, "fluency_score": None},
+        {"speaking_rate_wpm": 0.0, "fluency_score": 5.0, "error": "Format not recognised."},
+    ):
+        score, rubric = evaluation_service._calculate_delivery_score(unmeasured)
+        assert score is None
+        assert rubric == {"speech_pace": None, "fluency": None}
 
     # 3. Empty transcript testing
     ans_empty = Answer(
@@ -180,6 +167,8 @@ def test_2_speech_delivery_and_heuristic_fallback():
 
     empty_eval = evaluation_service.evaluate_answer(db, ans_empty.id)
     assert empty_eval.content_score == 0.0
+    assert empty_eval.overall_score == 0.0
+    assert empty_eval.delivery_score is None
     assert "Không phát hiện thấy phát biểu" in empty_eval.feedback_json["weaknesses"][0]
     print("PASS: Empty transcript handled gracefully with zero content score and guidance message.")
 
@@ -252,12 +241,8 @@ def test_4_full_pipeline_end_to_end():
 
     # Create temporary audio
     tmp_audio = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-    # 2 seconds simple tone
-    import numpy as np
-    import soundfile as sf
-    t = np.linspace(0, 2.0, int(16000 * 2.0), endpoint=False)
-    tone = np.sin(2 * np.pi * 440 * t) * 0.3
-    sf.write(tmp_audio.name, tone, 16000)
+    # STT and acoustic analysis are mocked below, so the content does not matter
+    tmp_audio.write(b"RIFF")
     tmp_audio.close()
 
     # Setup User, Project, Session, Question
@@ -329,6 +314,14 @@ def test_4_full_pipeline_end_to_end():
                 "segments": [{"start": 0.0, "end": 2.0, "text": "Hệ thống sử dụng AI nhận diện khuôn mặt..."}],
                 "duration": 2.0,
             },
+        ), patch(
+            "app.services.answer_processing_pipeline.audio_analysis_service.analyze_speech",
+            return_value={"speaking_rate_wpm": 130.0, "fluency_score": 9.0},
+        ), stub_llm(
+            findings(
+                {"status": "covered", "quote": "mã hoá bài thi bằng chữ ký RSA"},
+                strengths=["Nêu được chữ ký RSA"],
+            )
         ):
             # Run pipeline
             answer_processing_pipeline.process_answer(answer_id=answer.id, db_session=db)
@@ -451,7 +444,8 @@ def test_5_api_endpoints():
     print("PASS: GET /sessions/{session_id}/questions/{question_id}/evaluation returned HTTP 200 with full Rubric details.")
 
     # 3. Test POST reevaluate
-    resp_reeval = client.post(f"/api/sessions/{session_obj.id}/questions/{question.id}/evaluation/reevaluate", headers=headers)
+    with stub_llm(findings({"status": "covered", "quote": "kỹ thuật reranking"})):
+        resp_reeval = client.post(f"/api/sessions/{session_obj.id}/questions/{question.id}/evaluation/reevaluate", headers=headers)
     assert resp_reeval.status_code == 200
     reeval_data = resp_reeval.json()
     assert "overall_score" in reeval_data
@@ -503,7 +497,7 @@ if __name__ == "__main__":
         sys.modules[__name__],
         [
             test_1_evaluation_repo_and_schemas,
-            test_2_speech_delivery_and_heuristic_fallback,
+            test_2_speech_delivery_and_empty_transcript,
             test_3_privacy_lifecycle_audio_purge,
             test_4_full_pipeline_end_to_end,
             test_5_api_endpoints,

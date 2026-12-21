@@ -29,6 +29,8 @@ from app.services.stt_service import stt_service
 from app.services.answer_processing_pipeline import answer_processing_pipeline
 from app.repositories.answer_repo import answer_repo
 
+from tests.llm_stub import findings, stub_llm
+
 # Bound dynamically per test by tests/conftest.py (and in __main__ for direct runs)
 test_engine = None
 TestingSessionLocal = None
@@ -188,11 +190,12 @@ def test_answer_processing_pipeline_lifecycle():
 
         try:
             # Run background processing pipeline
-            answer_processing_pipeline.process_answer(answer_id=answer.id, db_session=db)
+            with stub_llm(findings({"status": "covered", "quote": "kiến trúc phân tầng"})):
+                answer_processing_pipeline.process_answer(answer_id=answer.id, db_session=db)
 
             # Re-fetch from DB
             db.refresh(answer)
-            assert answer.processing_status in ("evaluating", "completed"), f"Expected 'evaluating' or 'completed', got '{answer.processing_status}'"
+            assert answer.processing_status == "completed", f"Expected 'completed', got '{answer.processing_status}'"
             assert answer.transcript is not None
             assert "kiến trúc phân tầng" in answer.transcript
             assert len(answer.transcript_segments) == 1
